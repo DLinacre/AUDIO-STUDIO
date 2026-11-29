@@ -5,21 +5,25 @@ Set-Location $Root
 
 New-Item -ItemType Directory -Force -Path ".build\win", "dist" | Out-Null
 
-if (Get-Command clang++ -ErrorAction SilentlyContinue) {
-    $CXX = "clang++"
+if (-not [string]::IsNullOrWhiteSpace($env:CXX)) {
+    $CXX = $env:CXX
 } elseif (Get-Command g++ -ErrorAction SilentlyContinue) {
     $CXX = "g++"
+} elseif (Get-Command clang++ -ErrorAction SilentlyContinue) {
+    $CXX = "clang++"
 } else {
-    throw "No clang++ or g++ found in PATH. Install MSYS2 MinGW64 / LLVM or use scripts/build.sh with Zig."
+    throw "No g++ or clang++ found in PATH. Install MSYS2 MinGW64 / LLVM or use scripts/build.sh with Zig."
 }
 
 $RC = if (Get-Command windres -ErrorAction SilentlyContinue) { "windres" } elseif (Get-Command llvm-rc -ErrorAction SilentlyContinue) { "llvm-rc" } else { $null }
 $ResArgs = @()
 if ($RC -eq "windres") {
     & windres src\win\app.rc -O coff -o .build\win\app.res
+    if ($LASTEXITCODE -ne 0) { throw "windres failed with exit code $LASTEXITCODE" }
     $ResArgs = @(".build\win\app.res")
 } elseif ($RC -eq "llvm-rc") {
     & llvm-rc /fo .build\win\app.res src\win\app.rc
+    if ($LASTEXITCODE -ne 0) { throw "llvm-rc failed with exit code $LASTEXITCODE" }
     $ResArgs = @(".build\win\app.res")
 }
 
@@ -32,6 +36,7 @@ if ($RC -eq "windres") {
   -DNOMINMAX -mwindows `
   -lole32 -luuid -lavrt -lwinmm -lwinhttp -lgdiplus -lgdi32 -luser32 -lws2_32 -ldwmapi -lshell32 -lsapi -lbthprops -lbcrypt `
   -o dist\AudioStudio.exe
+if ($LASTEXITCODE -ne 0) { throw "$CXX failed with exit code $LASTEXITCODE" }
 
 $PkgDir = Join-Path $Root "dist\LIN4CRE-AudioStudio-win64"
 if (Test-Path $PkgDir) { Remove-Item -Recurse -Force $PkgDir }
