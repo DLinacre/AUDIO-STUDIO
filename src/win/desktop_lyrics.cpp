@@ -41,6 +41,36 @@ void DesktopLyricsManager::retry_attach() {
   retry_requested_ = true;
 }
 
+void DesktopLyricsManager::set_studio_track(const std::string& track_id,
+                                            const std::string& title,
+                                            const std::string& artist,
+                                            const ytl::Lyrics& lyrics,
+                                            int track_offset_ms) {
+  std::lock_guard<std::mutex> lock(mu_);
+  studio_track_active_ = true;
+  studio_track_id_ = track_id;
+  studio_track_offset_ms_ = track_offset_ms;
+  context_.track_title = title;
+  context_.track_artist = artist;
+  active_lyrics_ = lyrics;
+  if (!lyrics.lines.empty()) {
+    context_.lyrics_state = "ready";
+    context_.lyrics_source = lyrics.synced ? "studio_lrc" : "studio_plain";
+    context_.lyrics_synced = lyrics.synced;
+  } else {
+    context_.lyrics_state = "not_found";
+    context_.lyrics_source = "none";
+    context_.lyrics_synced = false;
+  }
+}
+
+void DesktopLyricsManager::clear_studio_track() {
+  std::lock_guard<std::mutex> lock(mu_);
+  studio_track_active_ = false;
+  studio_track_id_.clear();
+  studio_track_offset_ms_ = 0;
+}
+
 studio::copilot::LyricsContextInfo DesktopLyricsManager::get_context() const {
   std::lock_guard<std::mutex> lock(mu_);
   return context_;
@@ -49,6 +79,11 @@ studio::copilot::LyricsContextInfo DesktopLyricsManager::get_context() const {
 ytl::Lyrics DesktopLyricsManager::get_active_lyrics() const {
   std::lock_guard<std::mutex> lock(mu_);
   return active_lyrics_;
+}
+
+int DesktopLyricsManager::get_active_offset_ms() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return studio_track_offset_ms_;
 }
 
 #ifndef _WIN32
@@ -286,10 +321,20 @@ void DesktopLyricsManager::smtc_loop() {
         auto tr = ytl::clean_track(ytl::TrackInfo{title, artist, album, dur, ""}, false);
         std::string key = tr.artist + " - " + tr.title;
         if (tr.title.empty() || key == last_key) continue;
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          if (settings_.media_follow_mode == "studio_player") continue;
+          if (settings_.media_follow_mode == "auto" && studio_track_active_ &&
+              engine_.mode() == studio::audio::EngineMode::StudioTransport &&
+              engine_.get_diagnostics().transport_playing) {
+            continue;
+          }
+        }
         last_key = key;
 
         {
           std::lock_guard<std::mutex> lock(mu_);
+          studio_track_active_ = false;
           context_.track_title = tr.title;
           context_.track_artist = tr.artist;
           context_.lyrics_state = "searching";
@@ -418,7 +463,12 @@ void DesktopLyricsManager::thread_main() {
         std::wstring main_line = L"LIN4CRE Audio Studio";
         std::wstring sub_line;
         auto diag = engine_.get_diagnostics();
-        int64_t pos_ms = static_cast<int64_t>(diag.transport_pos_ms) + cfg.global_sync_offset_ms;
+        int track_off = 0;
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          track_off = studio_track_offset_ms_;
+        }
+        int64_t pos_ms = static_cast<int64_t>(diag.transport_pos_ms) + cfg.global_sync_offset_ms + track_off;
         if (!lyr.lines.empty()) {
           int idx = -1;
           for (int i = 0; i < static_cast<int>(lyr.lines.size()); ++i) {

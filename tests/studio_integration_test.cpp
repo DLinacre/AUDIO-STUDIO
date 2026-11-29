@@ -142,7 +142,8 @@ void test_library_and_path_security(const std::string& tmp_dir) {
 
   lib.enqueue(imp);
   CHECK(lib.get_queue().size() == 1);
-  lib.set_track_offset_ms("test artist|test song", -150);
+  std::string pref_key = ytl::track_preference_key(ytl::TrackInfo{imp.title, imp.artist, "", 0.0, imp.title});
+  lib.set_track_offset_ms(pref_key, -150);
 
   // Reload from disk and verify persistence
   studio::library::MusicLibrary lib2(tmp_dir + "/libdata", "data/catalog.json");
@@ -152,7 +153,7 @@ void test_library_and_path_security(const std::string& tmp_dir) {
   CHECK(loaded.title == "Test Song");
   CHECK(loaded.lyrics_status == "synced");
   CHECK(lib2.get_queue().size() == 1);
-  CHECK(lib2.get_track_offset_ms("test artist|test song") == -150);
+  CHECK(lib2.get_track_offset_ms(pref_key) == -150);
 }
 
 void test_server_security_and_api(const std::string& tmp_dir) {
@@ -246,6 +247,38 @@ void test_server_security_and_api(const std::string& tmp_dir) {
     CHECK(eps[0].dsp.bypass == true);
     CHECK(eps[0].dsp.clarity == studio::audio::ClarityPreset::Off);
     CHECK(eps[0].dsp.channel_mode == studio::audio::ChannelMode::Stereo);
+  }
+  // 9. Reject unsupported audio import extension & verify transport + live lyrics + diagnostics report
+  {
+    studio::server::HttpRequest req{"POST", "/api/library/import", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                    "{\"file_path\":\"/etc/passwd\"}"};
+    auto r = srv.handle_http_request(req);
+    CHECK(r.status == 400);
+  }
+  {
+    auto tracks = lib.list_tracks();
+    CHECK(!tracks.empty());
+    studio::server::HttpRequest load_req{"POST", "/api/transport/load", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                         "{\"track_id\":\"" + tracks[0].id + "\"}"};
+    auto lr = srv.handle_http_request(load_req);
+    CHECK(lr.status == 200);
+
+    studio::server::HttpRequest cur_req{"GET", "/api/lyrics/current", "", {{"host", host}, {"x-studio-token", srv.token()}}, ""};
+    auto cr = srv.handle_http_request(cur_req);
+    CHECK(cr.status == 200);
+    CHECK(cr.body.find("Hello Studio") != std::string::npos);
+
+    studio::server::HttpRequest off_req{"POST", "/api/lyrics/offset", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                        "{\"delta_ms\":100}"};
+    auto orsp = srv.handle_http_request(off_req);
+    CHECK(orsp.status == 200);
+    CHECK(orsp.body.find("-50") != std::string::npos);
+  }
+  {
+    studio::server::HttpRequest req{"GET", "/api/diagnostics/report", "", {{"host", host}, {"x-studio-token", srv.token()}}, ""};
+    auto r = srv.handle_http_request(req);
+    CHECK(r.status == 200);
+    CHECK(r.body.find("Living Room BT") != std::string::npos);
   }
 
   srv.stop();

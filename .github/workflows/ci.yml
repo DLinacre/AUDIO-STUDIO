@@ -1,0 +1,39 @@
+name: CI & Windows x64 Release Build
+
+on:
+  push:
+    branches: [main, "arena/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-and-build-win64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python & Zig cross-compiler
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ziglang & Pillow
+        run: |
+          python -m pip install --upgrade pip
+          pip install ziglang==0.17.1 Pillow
+
+      - name: Run all ASan/UBSan test suites & cross-compile Windows x64
+        env:
+          PYTHON_BIN: python
+        run: bash scripts/build.sh
+
+      - name: Upload Windows x64 Portable Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: LIN4CRE-AudioStudio-win64
+          path: |
+            dist/AudioStudio.exe
+            dist/LIN4CRE-AudioStudio-win64.zip
+          if-no-files-found: error

@@ -19,8 +19,12 @@ namespace studio::server {
 
 struct DesktopLyricsBridge {
   std::function<studio::copilot::LyricsContextInfo()> get_context;
+  std::function<ytl::Lyrics()> get_active_lyrics;
+  std::function<int()> get_active_offset_ms;
+  std::function<void(const std::string&, const std::string&, const std::string&, const ytl::Lyrics&, int)> set_studio_track;
   std::function<void(const studio::library::StudioSettings&)> apply_settings;
   std::function<void()> retry_desktop_attach;
+  std::function<void()> refresh_audio_endpoints;
   std::function<std::vector<studio::audio::DeviceDescriptor>()> enumerate_devices;
 };
 
@@ -83,6 +87,10 @@ class StudioServer {
 
   ytl::LrclibRateLimiter lrclib_rl_;
   std::mutex rl_mu_;
+  std::string active_track_id_;
+  std::string active_pref_key_;
+  ytl::Lyrics fallback_lyrics_;
+  studio::copilot::LyricsContextInfo fallback_ctx_;
 };
 
 }  // namespace studio::server

@@ -628,6 +628,14 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     if (mode == "loopback") engine_.set_mode(studio::audio::EngineMode::LoopbackMirror);
     else if (mode == "studio_transport") engine_.set_mode(studio::audio::EngineMode::StudioTransport);
     if (const auto* p = body_json.find("paused")) engine_.set_paused(p->b);
+    std::string pid = body_json.get_str("primary_device_id");
+    if (!pid.empty()) {
+      engine_.set_primary_device(pid);
+      auto s = library_.get_settings();
+      s.primary_device_id = pid;
+      library_.update_settings(s);
+    }
+    if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
     return json_resp(200, "{\"ok\":true}");
   }
 
@@ -691,6 +699,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
       s.endpoints.push_back(std::move(sep));
     }
     library_.update_settings(s);
+    if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
     return json_resp(200, "{\"ok\":true}");
   }
 
@@ -719,6 +728,26 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     engine_.set_mode(studio::audio::EngineMode::StudioTransport);
     engine_.transport_play();
     library_.record_playback(t.id, t.title, t.artist);
+
+    active_track_id_ = t.id;
+    active_pref_key_ = ytl::track_preference_key(ytl::TrackInfo{t.title, t.artist, t.album, t.duration_s, t.title});
+    int off_ms = library_.get_track_offset_ms(active_pref_key_);
+    ytl::Lyrics parsed;
+    if (!t.lrc_text.empty()) {
+      ytl::parse_local_lyrics(t.lrc_text, parsed);
+    } else if (!t.plain_lyrics.empty()) {
+      ytl::parse_local_lyrics(t.plain_lyrics, parsed);
+    }
+    fallback_lyrics_ = parsed;
+    fallback_ctx_.track_title = t.title;
+    fallback_ctx_.track_artist = t.artist;
+    fallback_ctx_.lyrics_synced = parsed.synced;
+    fallback_ctx_.lyrics_state = parsed.lines.empty() ? "not_found" : "ready";
+    fallback_ctx_.lyrics_source = parsed.lines.empty() ? "none" : (parsed.synced ? "studio_lrc" : "studio_plain");
+    if (bridge_.set_studio_track) {
+      bridge_.set_studio_track(t.id, t.title, t.artist, parsed, off_ms);
+    }
+    if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
     return json_resp(200, "{\"ok\":true}");
   }
 
@@ -878,6 +907,10 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
 
   if (req.method == "POST" && req.path == "/api/library/import") {
     std::string path = body_json.get_str("file_path");
+    std::string ext = ytl::to_lower_ascii(fs::path(path).extension().string());
+    if (ext != ".wav" && ext != ".mp3" && ext != ".flac") {
+      return json_error(400, "Unsupported file format. Supported local audio formats: .wav, .mp3, .flac.");
+    }
     std::string title = body_json.get_str("title");
     std::string artist = body_json.get_str("artist");
     studio::library::TrackEntry out;
@@ -898,7 +931,80 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     if (!library_.save_track_lyrics(id, text, synced, source, false)) {
       return json_error(404, "Track not found or invalid ID.");
     }
+    if (id == active_track_id_) {
+      ytl::Lyrics parsed;
+      ytl::parse_local_lyrics(text, parsed);
+      fallback_lyrics_ = parsed;
+      fallback_ctx_.lyrics_synced = parsed.synced;
+      fallback_ctx_.lyrics_state = parsed.lines.empty() ? "not_found" : "ready";
+      fallback_ctx_.lyrics_source = source;
+      if (bridge_.set_studio_track) {
+        studio::library::TrackEntry t;
+        if (library_.get_track(id, t)) {
+          bridge_.set_studio_track(t.id, t.title, t.artist, parsed, library_.get_track_offset_ms(active_pref_key_));
+        }
+      }
+    }
     return json_resp(200, "{\"ok\":true}");
+  }
+
+  if (req.method == "GET" && req.path == "/api/lyrics/current") {
+    auto diag = engine_.get_diagnostics();
+    auto settings = library_.get_settings();
+    ytl::Lyrics lyr = bridge_.get_active_lyrics ? bridge_.get_active_lyrics() : fallback_lyrics_;
+    auto ctx = bridge_.get_context ? bridge_.get_context() : fallback_ctx_;
+    int track_off = bridge_.get_active_offset_ms ? bridge_.get_active_offset_ms()
+                                                 : library_.get_track_offset_ms(active_pref_key_);
+    int64_t pos_ms = static_cast<int64_t>(diag.transport_pos_ms) + settings.global_sync_offset_ms + track_off;
+    int active_idx = -1;
+    for (int i = 0; i < static_cast<int>(lyr.lines.size()); ++i) {
+      if (lyr.lines[static_cast<size_t>(i)].t_ms <= pos_ms) active_idx = i;
+      else break;
+    }
+    std::ostringstream os;
+    os << "{\"ok\":true,"
+       << "\"track_id\":\"" << studio::library::json_escape(active_track_id_) << "\","
+       << "\"track_title\":\"" << studio::library::json_escape(ctx.track_title) << "\","
+       << "\"track_artist\":\"" << studio::library::json_escape(ctx.track_artist) << "\","
+       << "\"synced\":" << (lyr.synced ? "true" : "false") << ","
+       << "\"track_offset_ms\":" << track_off << ","
+       << "\"active_index\":" << active_idx << ","
+       << "\"lines\":[";
+    for (size_t i = 0; i < lyr.lines.size(); ++i) {
+      if (i > 0) os << ",";
+      os << "{\"t_ms\":" << lyr.lines[i].t_ms << ",\"text\":\""
+         << studio::library::json_escape(lyr.lines[i].text) << "\"}";
+    }
+    os << "]}";
+    return json_resp(200, os.str());
+  }
+
+  if (req.method == "POST" && req.path == "/api/lyrics/offset") {
+    int delta = static_cast<int>(body_json.get_num("delta_ms", 0.0));
+    int cur = active_pref_key_.empty() ? 0 : library_.get_track_offset_ms(active_pref_key_);
+    int next_off = std::clamp(cur + delta, -60000, 60000);
+    if (!active_pref_key_.empty()) {
+      library_.set_track_offset_ms(active_pref_key_, next_off);
+    }
+    if (bridge_.set_studio_track && !active_track_id_.empty()) {
+      studio::library::TrackEntry t;
+      if (library_.get_track(active_track_id_, t)) {
+        ytl::Lyrics lyr = bridge_.get_active_lyrics ? bridge_.get_active_lyrics() : fallback_lyrics_;
+        bridge_.set_studio_track(t.id, t.title, t.artist, lyr, next_off);
+      }
+    }
+    return json_resp(200, "{\"ok\":true,\"track_offset_ms\":" + std::to_string(next_off) + "}");
+  }
+
+  if (req.method == "GET" && req.path == "/api/diagnostics/report") {
+    studio::copilot::LyricsContextInfo lyr = bridge_.get_context ? bridge_.get_context() : fallback_ctx_;
+    auto resp = studio::copilot::analyze_deterministic("summary", engine_.get_diagnostics(), lyr);
+    const char* user_env = std::getenv("USERNAME");
+    if (!user_env) user_env = std::getenv("USER");
+    std::string scrubbed = ytl::redact_report(resp.diagnostic_summary,
+                                              library_.data_dir(),
+                                              user_env ? user_env : "");
+    return json_resp(200, "{\"ok\":true,\"report\":\"" + studio::library::json_escape(scrubbed) + "\"}");
   }
 
   if (req.method == "DELETE" && ytl::starts_with(req.path, "/api/library/")) {

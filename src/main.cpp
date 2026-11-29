@@ -254,9 +254,16 @@ int main(int argc, char** argv) {
 
   studio::server::DesktopLyricsBridge bridge;
   bridge.get_context = [&desktop]() { return desktop.get_context(); };
+  bridge.get_active_lyrics = [&desktop]() { return desktop.get_active_lyrics(); };
+  bridge.get_active_offset_ms = [&desktop]() { return desktop.get_active_offset_ms(); };
+  bridge.set_studio_track = [&desktop](const std::string& id, const std::string& title,
+                                       const std::string& artist, const ytl::Lyrics& lyr, int off) {
+    desktop.set_studio_track(id, title, artist, lyr, off);
+  };
   bridge.apply_settings = [&desktop](const studio::library::StudioSettings& s) { desktop.apply_settings(s); };
   bridge.retry_desktop_attach = [&desktop]() { desktop.retry_attach(); };
 #ifdef _WIN32
+  bridge.refresh_audio_endpoints = [&wasapi]() { wasapi.refresh_devices_async(); };
   bridge.enumerate_devices = [&wasapi]() { return wasapi.enumerate_devices(); };
 #endif
 

@@ -28,8 +28,16 @@ class DesktopLyricsManager {
   void apply_settings(const studio::library::StudioSettings& s);
   void retry_attach();
 
+  void set_studio_track(const std::string& track_id,
+                        const std::string& title,
+                        const std::string& artist,
+                        const ytl::Lyrics& lyrics,
+                        int track_offset_ms = 0);
+  void clear_studio_track();
+
   studio::copilot::LyricsContextInfo get_context() const;
   ytl::Lyrics get_active_lyrics() const;
+  int get_active_offset_ms() const;
 
  private:
 #ifdef _WIN32
@@ -46,6 +54,9 @@ class DesktopLyricsManager {
   studio::library::StudioSettings settings_;
   studio::copilot::LyricsContextInfo context_;
   ytl::Lyrics active_lyrics_;
+  std::string studio_track_id_;
+  int studio_track_offset_ms_ = 0;
+  bool studio_track_active_ = false;
   bool running_ = false;
   bool retry_requested_ = false;
 };

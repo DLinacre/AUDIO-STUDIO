@@ -89,7 +89,10 @@ function renderEndpoints(endpoints) {
           <span class="badge">${ep.state}</span>
           <span class="mono">${ep.sample_rate} Hz · ${ep.format} · ${ep.channels}ch · ${ep.is_bluetooth ? "Bluetooth" : "Wired"}</span>
         </div>
-        <label><input type="checkbox" ${ep.enabled ? "checked" : ""} data-act="toggle" /> Enabled</label>
+        <div class="btn-row">
+          <button class="btn btn-ghost" data-act="primary">Set Primary</button>
+          <label><input type="checkbox" ${ep.enabled ? "checked" : ""} data-act="toggle" /> Enabled</label>
+        </div>
       </div>
       <div class="mono">
         Total Pipeline Delay: ${ep.total_delay_ms.toFixed(1)} ms
@@ -119,6 +122,11 @@ function renderEndpoints(endpoints) {
         </label>
       </div>
     `;
+    row.querySelector('[data-act="primary"]').addEventListener("click", () =>
+      api("POST", "/api/routing/mode", { primary_device_id: ep.id }).then(() => {
+        showToast(`Primary endpoint set to "${ep.name || ep.id}"`);
+        refreshState();
+      }).catch(err => showToast(err.message, true)));
     row.querySelector('[data-act="toggle"]').addEventListener("change", e =>
       api("POST", "/api/routing/endpoint", { id: ep.id, enabled: e.target.checked }).catch(err => showToast(err.message, true)));
     row.querySelector('[data-act="offset"]').addEventListener("change", e =>
@@ -324,16 +332,88 @@ document.getElementById("dlApplyBtn").addEventListener("click", () =>
 document.getElementById("dlRetryBtn").addEventListener("click", () =>
   api("POST", "/api/lyrics/desktop", { retry_attach: true }).then(() => showToast("Triggered wallpaper attachment retry.")));
 
+let activeTrackId = "";
+let lastLookupLrc = null;
+
+async function refreshLyrics() {
+  try {
+    const l = await api("GET", "/api/lyrics/current");
+    activeTrackId = l.track_id || "";
+    document.getElementById("npOffsetBadge").textContent = `${l.track_offset_ms || 0} ms`;
+    const stage = document.getElementById("npLyricsStage");
+    if (!l.lines || !l.lines.length) {
+      stage.innerHTML = `<div class="lyric-muted">Play media or search LRCLIB in Desktop Lyrics to view timed lines.</div>`;
+      return;
+    }
+    stage.innerHTML = "";
+    l.lines.forEach((line, idx) => {
+      const div = document.createElement("div");
+      div.className = "lyric-line" + (idx === l.active_index ? " active" : "");
+      div.textContent = line.text || "♪";
+      stage.appendChild(div);
+      if (idx === l.active_index) {
+        div.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+    });
+  } catch (e) {}
+}
+
+document.getElementById("npOffMinusBtn").addEventListener("click", () =>
+  api("POST", "/api/lyrics/offset", { delta_ms: -100 }).then(refreshLyrics).catch(e => showToast(e.message, true)));
+document.getElementById("npOffPlusBtn").addEventListener("click", () =>
+  api("POST", "/api/lyrics/offset", { delta_ms: 100 }).then(refreshLyrics).catch(e => showToast(e.message, true)));
+
 document.getElementById("lrcLookupBtn").addEventListener("click", async () => {
   const title = document.getElementById("lrcSearchTitle").value.trim();
   const artist = document.getElementById("lrcSearchArtist").value.trim();
   const box = document.getElementById("lrcLookupResult");
   try {
     const res = await api("POST", "/api/lyrics/lookup", { title, artist });
+    lastLookupLrc = res;
     box.innerHTML = res.lines.map(l => `<div class="lyric-line"><span class="mono">[${fmtMs(l.t_ms)}]</span> ${l.text}</div>`).join("");
   } catch (e) {
+    lastLookupLrc = null;
     box.innerHTML = `<div class="lyric-muted">${e.message}</div>`;
   }
+});
+
+document.getElementById("lrcSaveActiveBtn").addEventListener("click", async () => {
+  if (!activeTrackId) return showToast("Load a local track into Studio Transport first.", true);
+  if (!lastLookupLrc || !lastLookupLrc.lines || !lastLookupLrc.lines.length) {
+    return showToast("Search LRCLIB first.", true);
+  }
+  const lrc = lastLookupLrc.lines.map(l => {
+    const ms = Math.max(0, Math.floor(l.t_ms));
+    const m = Math.floor(ms / 60000);
+    const s = Math.floor((ms % 60000) / 1000);
+    const cs = Math.floor((ms % 1000) / 10);
+    return `[${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}]${l.text}`;
+  }).join("\n");
+  await api("POST", "/api/library/lyrics", { track_id: activeTrackId, lyrics: lrc, synced: !!lastLookupLrc.synced, source: "lrclib" });
+  showToast("Attached LRCLIB lyrics to active track.");
+  refreshLyrics();
+  refreshLibrary();
+});
+
+document.getElementById("saveCustomLrcBtn").addEventListener("click", async () => {
+  if (!activeTrackId) return showToast("Load a local track into Studio Transport first.", true);
+  const txt = document.getElementById("customLrcInput").value;
+  if (!txt.trim()) return showToast("Paste LRC or plain lyrics first.", true);
+  const synced = /\[\d{1,2}:\d{2}/.test(txt);
+  await api("POST", "/api/library/lyrics", { track_id: activeTrackId, lyrics: txt, synced, source: "manual" });
+  showToast("Saved custom lyrics to active track.");
+  refreshLyrics();
+  refreshLibrary();
+});
+
+document.getElementById("exportDiagBtn").addEventListener("click", async () => {
+  try {
+    const r = await api("GET", "/api/diagnostics/report");
+    const box = document.getElementById("diagReportBox");
+    box.textContent = r.report;
+    box.classList.remove("hidden");
+    showToast("Generated scrubbed diagnostic report.");
+  } catch (e) { showToast(e.message, true); }
 });
 
 document.getElementById("micToggleBtn").addEventListener("click", () =>
@@ -407,4 +487,6 @@ api("GET", "/api/copilot/status").then(d => {
 
 refreshState();
 refreshLibrary();
+refreshLyrics();
 setInterval(refreshState, 250);
+setInterval(refreshLyrics, 500);

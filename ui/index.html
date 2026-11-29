@@ -93,7 +93,12 @@
           <div class="card">
             <div class="card-head">
               <h2>Synchronized Lyrics</h2>
-              <span class="badge" id="npLyricsBadge">Idle</span>
+              <div class="btn-row">
+                <button class="btn btn-ghost" id="npOffMinusBtn" title="Shift lyrics 100ms earlier">-100ms</button>
+                <span class="mono" id="npOffsetBadge">0 ms</span>
+                <button class="btn btn-ghost" id="npOffPlusBtn" title="Shift lyrics 100ms later">+100ms</button>
+                <span class="badge" id="npLyricsBadge">Idle</span>
+              </div>
             </div>
             <div class="lyrics-stage" id="npLyricsStage">
               <div class="lyric-muted">Play media or search LRCLIB in Desktop Lyrics to view timed lines.</div>
@@ -175,9 +180,17 @@
             </div>
             <div class="btn-row" style="margin-top:10px;">
               <button class="btn btn-primary" id="lrcLookupBtn">Search LRCLIB</button>
+              <button class="btn btn-ghost" id="lrcSaveActiveBtn">Attach Result to Active Track</button>
             </div>
             <div class="lyrics-stage" id="lrcLookupResult" style="margin-top:12px; min-height:140px;">
               <div class="lyric-muted">LRCLIB lookup results will appear here (uses polite rate limiting and strict artist/title/duration matching).</div>
+            </div>
+            <div style="margin-top:12px;">
+              <label style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;">
+                Custom LRC / Plain Lyrics (paste and save to active track)
+                <textarea id="customLrcInput" rows="4" style="width:100%;border-radius:7px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);padding:8px;font-family:monospace;"></textarea>
+              </label>
+              <button class="btn btn-ghost" id="saveCustomLrcBtn" style="margin-top:6px;">Save Custom Lyrics to Active Track</button>
             </div>
           </div>
         </div>
@@ -308,16 +321,20 @@
         <div class="card">
           <div class="card-head">
             <h2>Live Hardware &amp; Clock Diagnostics</h2>
-            <label>UI Theme
-              <select id="uiThemeSelect">
-                <option value="cyberpunk">Cyberpunk Neon</option>
-                <option value="velvet">Velvet Gold</option>
-                <option value="midnight">Midnight Minimal</option>
-                <option value="light">Light Studio</option>
-              </select>
-            </label>
+            <div class="btn-row">
+              <button class="btn btn-ghost" id="exportDiagBtn">Export Scrubbed Report</button>
+              <label>UI Theme
+                <select id="uiThemeSelect">
+                  <option value="cyberpunk">Cyberpunk Neon</option>
+                  <option value="velvet">Velvet Gold</option>
+                  <option value="midnight">Midnight Minimal</option>
+                  <option value="light">Light Studio</option>
+                </select>
+              </label>
+            </div>
           </div>
           <div id="diagTableWrap" class="diag-table-wrap"></div>
+          <pre class="copilot-output hidden" id="diagReportBox"></pre>
         </div>
       </section>
     </main>
