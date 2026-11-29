@@ -79,13 +79,16 @@ jobs:
           if (Test-Path "C:\msys64\ucrt64\bin") {
             $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
           }
-          try {
-            $out = & .\scripts\build.ps1 2>&1
-            $out | ForEach-Object { Write-Host $_ }
-          } catch {
-            $msg = ($_ | Out-String).Trim()
-            Write-Host "::error::$msg"
-            throw
+          $log = & {
+            $ErrorActionPreference = "Continue"
+            & .\scripts\build.ps1 2>&1
+          } | Out-String
+          Write-Host $log
+          if (-not (Test-Path "dist\LIN4CRE-AudioStudio-win64.zip") -or $LASTEXITCODE -ne 0) {
+            $flat = ($log -split "\r?\n" | Where-Object { $_ -match "error:|warning:|undefined|failed" } | Select-Object -First 15) -join " || "
+            if ([string]::IsNullOrWhiteSpace($flat)) { $flat = ($log -replace "\r?\n", " || ") }
+            Write-Host "::error::$flat"
+            exit 1
           }
 
       - name: Run Native Windows Headless Runtime Probe (--verify-windows)
