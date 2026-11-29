@@ -57,9 +57,6 @@ jobs:
 
   native-windows-build-and-probe:
     runs-on: windows-latest
-    permissions:
-      contents: write
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -121,96 +118,6 @@ jobs:
                 throw "Probe $($prop.Name) reported FAIL | json=$($rawJson -replace '\r?\n',' ')"
               }
             }
-          } catch {
-            Write-Host "::error::$($_.Exception.Message)"
-            throw
-          }
-
-      - name: Capture Real Application Screenshots via Headless AudioStudio.exe + Edge
-        if: github.ref == 'refs/heads/arena/5f4ef91d-audio-studio'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $false
-          try {
-            python -m pip install --quiet playwright pillow
-            if ($LASTEXITCODE -ne 0) { throw "pip install failed ($LASTEXITCODE)" }
-            $py = @'
-          import os, re, subprocess, time
-          from PIL import Image
-          from playwright.sync_api import sync_playwright
-
-          os.makedirs("docs/screenshots", exist_ok=True)
-          proc = subprocess.Popen(
-              ["dist/AudioStudio.exe", "--headless", "--port", "45123"],
-              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
-          )
-          url = None
-          t0 = time.time()
-          seen = []
-          while time.time() - t0 < 25:
-              line = proc.stdout.readline()
-              if not line:
-                  if proc.poll() is not None:
-                      raise RuntimeError(f"AudioStudio exited early ({proc.returncode}): {' | '.join(seen)}")
-                  time.sleep(0.1)
-                  continue
-              seen.append(line.strip())
-              print(line.strip(), flush=True)
-              m = re.search(r"(http://127\.0\.0\.1:\d+/\?token=[0-9a-f]+)", line)
-              if m:
-                  url = m.group(1)
-                  break
-          if not url:
-              proc.terminate()
-              raise RuntimeError(f"Timed out waiting for URL; saw: {' | '.join(seen)}")
-
-          shots = [
-              (None, "docs/screenshots/01-now-playing.png"),
-              ("routing", "docs/screenshots/02-audio-routing.png"),
-              ("desktop-lyrics", "docs/screenshots/03-desktop-lyrics.png"),
-              ("karaoke", "docs/screenshots/04-karaoke-studio.png"),
-              ("diagnostics", "docs/screenshots/05-diagnostics-settings.png"),
-          ]
-          try:
-              with sync_playwright() as p:
-                  browser = p.chromium.launch(channel="msedge", headless=True)
-                  page = browser.new_page(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
-                  page.goto(url, wait_until="load")
-                  page.wait_for_function(
-                      "() => { const el = document.getElementById('engineStatusPill'); return el && el.textContent.trim() !== 'Connecting...'; }",
-                      timeout=15000,
-                  )
-                  page.wait_for_timeout(1200)
-                  for tab, path in shots:
-                      if tab:
-                          page.click(f'button.nav-btn[data-tab="{tab}"]')
-                          page.wait_for_timeout(700)
-                      page.screenshot(path=path, full_page=False)
-                      im = Image.open(path)
-                      im.save(path, format="PNG", optimize=True)
-                      print(f"Captured {path} ({os.path.getsize(path)} bytes)", flush=True)
-                  browser.close()
-          finally:
-              proc.terminate()
-              try:
-                  proc.wait(timeout=5)
-              except Exception:
-                  proc.kill()
-          '@
-            $pyOut = $py | python - 2>&1
-            $pyRc = $LASTEXITCODE
-            Write-Host ($pyOut -join "`n")
-            if ($pyRc -ne 0) { throw "Screenshot script failed ($pyRc): $($pyOut -join ' | ')" }
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add docs/screenshots/*.png
-            git commit -m "[skip ci] Add real Windows AudioStudio screenshots"
-            if ($LASTEXITCODE -ne 0) { throw "git commit failed ($LASTEXITCODE)" }
-            $pushOut = git push origin HEAD:arena/5f4ef91d-audio-studio 2>&1
-            $pushRc = $LASTEXITCODE
-            Write-Host ($pushOut -join "`n")
-            if ($pushRc -ne 0) { throw "git push failed ($pushRc): $($pushOut -join ' | ')" }
           } catch {
             Write-Host "::error::$($_.Exception.Message)"
             throw
