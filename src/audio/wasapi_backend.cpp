@@ -519,7 +519,7 @@ struct WasapiBackend::Impl {
           uint64_t now = qpc_now_ns();
           double dt = std::clamp(static_cast<double>(now - last_qpc) * 1e-9, 0.001, 0.05);
           last_qpc = now;
-          uint32_t sr = engine.get_diagnostics().sample_rate;
+          uint32_t sr = engine.engine_sample_rate();
           size_t frames = std::max<size_t>(64, static_cast<size_t>(std::llround(dt * sr)));
           engine.step_studio_transport(frames, now);
         }
@@ -542,6 +542,12 @@ struct WasapiBackend::Impl {
       if (!sel_id.empty()) {
         std::wstring wid = utf8_to_wide(sel_id);
         enumerator->GetDevice(wid.c_str(), primary_dev.put());
+        if (primary_dev) {
+          DWORD st = 0;
+          if (FAILED(primary_dev->GetState(&st)) || st != DEVICE_STATE_ACTIVE) {
+            primary_dev.reset();
+          }
+        }
       }
       if (!primary_dev) {
         hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, primary_dev.put());
@@ -685,9 +691,16 @@ struct WasapiBackend::Impl {
 
   void run_mic_loop() {
     HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::vector<float> stereo_tmp;
+    std::vector<float> mono_tmp;
+    std::vector<float> resamp_tmp;
+    stereo_tmp.reserve(4096 * 2);
+    mono_tmp.reserve(4096);
+    resamp_tmp.reserve(4096);
+
     while (running.load()) {
-      if (!engine.get_diagnostics().mic_enabled) {
-        Sleep(100);
+      if (!engine.is_mic_enabled() && !engine.is_calibrating()) {
+        Sleep(40);
         continue;
       }
 
@@ -700,10 +713,20 @@ struct WasapiBackend::Impl {
         continue;
       }
 
+      std::string target_mic_id = engine.is_calibrating() ? engine.active_calibration_mic_id() : "";
       ComPtr<IMMDevice> mic_dev;
-      if (FAILED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, mic_dev.put())) ||
-          !mic_dev) {
-        Sleep(500);
+      if (!target_mic_id.empty()) {
+        std::wstring wmic = utf8_to_wide(target_mic_id);
+        enumerator->GetDevice(wmic.c_str(), mic_dev.put());
+      }
+      if (!mic_dev) {
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, mic_dev.put())) ||
+            !mic_dev) {
+          enumerator->GetDefaultAudioEndpoint(eCapture, eMultimedia, mic_dev.put());
+        }
+      }
+      if (!mic_dev) {
+        Sleep(400);
         continue;
       }
 
@@ -711,20 +734,20 @@ struct WasapiBackend::Impl {
       if (FAILED(mic_dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                    reinterpret_cast<void**>(mic_client.put()))) ||
           !mic_client) {
-        Sleep(500);
+        Sleep(400);
         continue;
       }
 
       WAVEFORMATEX* pMix = nullptr;
       if (FAILED(mic_client->GetMixFormat(&pMix)) || !pMix) {
-        Sleep(500);
+        Sleep(400);
         continue;
       }
       AudioFormat fmt = parse_waveformat(pMix);
       HRESULT hr = mic_client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200000, 0, pMix, nullptr);
       CoTaskMemFree(pMix);
       if (FAILED(hr)) {
-        Sleep(500);
+        Sleep(400);
         continue;
       }
 
@@ -732,18 +755,18 @@ struct WasapiBackend::Impl {
       if (FAILED(mic_client->GetService(__uuidof(IAudioCaptureClient),
                                         reinterpret_cast<void**>(cap_client.put()))) ||
           !cap_client) {
-        Sleep(500);
+        Sleep(400);
         continue;
       }
 
       if (FAILED(mic_client->Start())) {
-        Sleep(500);
+        Sleep(400);
         continue;
       }
 
-      std::vector<float> stereo_tmp;
-      std::vector<float> mono_tmp;
-      while (running.load() && engine.get_diagnostics().mic_enabled && !reset_requested.load()) {
+      while (running.load() && (engine.is_mic_enabled() || engine.is_calibrating()) &&
+             !reset_requested.load() &&
+             (!engine.is_calibrating() || engine.active_calibration_mic_id() == target_mic_id)) {
         Sleep(5);
         UINT32 pkt = 0;
         while (SUCCEEDED(cap_client->GetNextPacketSize(&pkt)) && pkt > 0) {
@@ -759,7 +782,22 @@ struct WasapiBackend::Impl {
               for (UINT32 i = 0; i < num_frames; ++i) {
                 mono_tmp[i] = 0.5f * (stereo_tmp[i * 2] + stereo_tmp[i * 2 + 1]);
               }
-              engine.push_mic_audio(mono_tmp.data(), num_frames);
+              uint32_t target_sr = engine.engine_sample_rate();
+              if (fmt.sample_rate > 0 && target_sr > 0 && fmt.sample_rate != target_sr) {
+                double ratio = static_cast<double>(fmt.sample_rate) / static_cast<double>(target_sr);
+                size_t out_n = std::max<size_t>(1, static_cast<size_t>(std::llround(num_frames / ratio)));
+                resamp_tmp.resize(out_n);
+                for (size_t j = 0; j < out_n; ++j) {
+                  double src_pos = std::min<double>(static_cast<double>(num_frames - 1), j * ratio);
+                  size_t idx0 = static_cast<size_t>(src_pos);
+                  size_t idx1 = std::min<size_t>(num_frames - 1, idx0 + 1);
+                  float frac = static_cast<float>(src_pos - static_cast<double>(idx0));
+                  resamp_tmp[j] = mono_tmp[idx0] * (1.0f - frac) + mono_tmp[idx1] * frac;
+                }
+                engine.push_mic_audio(resamp_tmp.data(), out_n);
+              } else {
+                engine.push_mic_audio(mono_tmp.data(), num_frames);
+              }
             }
           }
           cap_client->ReleaseBuffer(num_frames);
@@ -939,6 +977,60 @@ struct WasapiBackend::Impl {
                 dd.native_format = parse_waveformat(pMix);
                 CoTaskMemFree(pMix);
               }
+            }
+          }
+          out.push_back(std::move(dd));
+        }
+      }
+
+      std::string def_cap_id;
+      {
+        ComPtr<IMMDevice> def_c;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, def_c.put())) && def_c) {
+          LPWSTR wid = nullptr;
+          if (SUCCEEDED(def_c->GetId(&wid)) && wid) {
+            def_cap_id = wide_to_utf8(wid);
+            CoTaskMemFree(wid);
+          }
+        }
+      }
+
+      ComPtr<IMMDeviceCollection> cap_coll;
+      if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, cap_coll.put())) &&
+          cap_coll) {
+        UINT count = 0;
+        cap_coll->GetCount(&count);
+        for (UINT i = 0; i < count; ++i) {
+          ComPtr<IMMDevice> dev;
+          if (FAILED(cap_coll->Item(i, dev.put())) || !dev) continue;
+          LPWSTR wid = nullptr;
+          std::string id;
+          if (SUCCEEDED(dev->GetId(&wid)) && wid) {
+            id = wide_to_utf8(wid);
+            CoTaskMemFree(wid);
+          }
+          std::string name = get_device_prop_string(dev.ptr, PKEY_Device_FriendlyName);
+          if (name.empty()) name = "Microphone Input";
+
+          DeviceDescriptor dd;
+          dd.id = id;
+          dd.name = name;
+          dd.is_capture = true;
+          dd.is_default_capture = (!def_cap_id.empty() && id == def_cap_id);
+          dd.is_bluetooth = is_bluetooth_device(dev.ptr, name);
+          dd.is_hands_free = contains_ci(name, "Hands-Free");
+          dd.is_active = true;
+          dd.state_label = "active";
+          dd.connection_type = dd.is_bluetooth ? "Bluetooth Mic" : "Microphone / Line-In";
+
+          ComPtr<IAudioClient> ac;
+          if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                      reinterpret_cast<void**>(ac.put()))) &&
+              ac) {
+            WAVEFORMATEX* pMix = nullptr;
+            if (SUCCEEDED(ac->GetMixFormat(&pMix)) && pMix) {
+              dd.native_format = parse_waveformat(pMix);
+              CoTaskMemFree(pMix);
             }
           }
           out.push_back(std::move(dd));

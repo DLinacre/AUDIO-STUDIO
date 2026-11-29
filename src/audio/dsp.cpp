@@ -293,6 +293,21 @@ void ContinuousResampler::push(const float* interleaved_stereo, size_t frames) {
   }
 }
 
+void ContinuousResampler::push_silence(size_t frames) {
+  if (frames == 0) return;
+  for (size_t i = 0; i < frames; ++i) {
+    size_t idx = static_cast<size_t>(write_pos_) & capacity_mask_;
+    ring_l_[idx] = 0.0f;
+    ring_r_[idx] = 0.0f;
+    ++write_pos_;
+  }
+  double max_safe = static_cast<double>(capacity_ - 64);
+  if (static_cast<double>(write_pos_) - read_pos_ > max_safe) {
+    read_pos_ = static_cast<double>(write_pos_) - max_safe * 0.5;
+    ++recoveries_;
+  }
+}
+
 double ContinuousResampler::buffered_frames() const {
   return static_cast<double>(write_pos_) - read_pos_;
 }
@@ -663,7 +678,9 @@ void FftAnalyzer::radix2_fft(float* re, float* im, int n) {
 
 YinPitchDetector::YinPitchDetector(uint32_t sample_rate, size_t window_size)
     : sample_rate_(std::max<uint32_t>(8000, sample_rate)),
-      window_size_(std::max<size_t>(512, window_size)) {}
+      window_size_(std::max<size_t>(512, window_size)),
+      diff_(window_size_, 0.0),
+      cmndf_(window_size_, 1.0) {}
 
 void YinPitchDetector::set_sample_rate(uint32_t sample_rate) {
   sample_rate_ = std::max<uint32_t>(8000, sample_rate);
@@ -688,28 +705,31 @@ PitchEstimate YinPitchDetector::detect(const float* mono_samples, size_t count) 
   size_t max_lag = std::min(half - 1, static_cast<size_t>(sample_rate_ / 65));  // ~65 Hz min
   if (min_lag >= max_lag) return est;
 
-  std::vector<double> diff(max_lag + 1, 0.0);
+  if (diff_.size() <= max_lag) {
+    diff_.assign(max_lag + 1, 0.0);
+    cmndf_.assign(max_lag + 1, 1.0);
+  }
   for (size_t tau = 1; tau <= max_lag; ++tau) {
     double sum = 0.0;
     for (size_t i = 0; i < half; ++i) {
       double d = static_cast<double>(mono_samples[i]) - static_cast<double>(mono_samples[i + tau]);
       sum += d * d;
     }
-    diff[tau] = sum;
+    diff_[tau] = sum;
   }
 
-  std::vector<double> cmndf(max_lag + 1, 1.0);
+  cmndf_[0] = 1.0;
   double running_sum = 0.0;
   for (size_t tau = 1; tau <= max_lag; ++tau) {
-    running_sum += diff[tau];
-    cmndf[tau] = (running_sum > 1e-12) ? (diff[tau] * static_cast<double>(tau) / running_sum) : 1.0;
+    running_sum += diff_[tau];
+    cmndf_[tau] = (running_sum > 1e-12) ? (diff_[tau] * static_cast<double>(tau) / running_sum) : 1.0;
   }
 
   constexpr double kThreshold = 0.15;
   size_t tau_found = 0;
   for (size_t tau = min_lag; tau <= max_lag; ++tau) {
-    if (cmndf[tau] < kThreshold) {
-      while (tau + 1 <= max_lag && cmndf[tau + 1] < cmndf[tau]) ++tau;
+    if (cmndf_[tau] < kThreshold) {
+      while (tau + 1 <= max_lag && cmndf_[tau + 1] < cmndf_[tau]) ++tau;
       tau_found = tau;
       break;
     }
@@ -718,16 +738,16 @@ PitchEstimate YinPitchDetector::detect(const float* mono_samples, size_t count) 
     // Fallback to global minimum if close enough
     double best = 1.0;
     for (size_t tau = min_lag; tau <= max_lag; ++tau) {
-      if (cmndf[tau] < best) { best = cmndf[tau]; tau_found = tau; }
+      if (cmndf_[tau] < best) { best = cmndf_[tau]; tau_found = tau; }
     }
     if (best > 0.25 || tau_found == 0) return est;
   }
 
   double better_tau = static_cast<double>(tau_found);
   if (tau_found > 1 && tau_found + 1 <= max_lag) {
-    double s0 = cmndf[tau_found - 1];
-    double s1 = cmndf[tau_found];
-    double s2 = cmndf[tau_found + 1];
+    double s0 = cmndf_[tau_found - 1];
+    double s1 = cmndf_[tau_found];
+    double s2 = cmndf_[tau_found + 1];
     double denom = 2.0 * (2.0 * s1 - s2 - s0);
     if (std::abs(denom) > 1e-12) {
       better_tau += (s2 - s0) / denom;
@@ -749,9 +769,83 @@ PitchEstimate YinPitchDetector::detect(const float* mono_samples, size_t count) 
   est.frequency_hz = static_cast<float>(freq);
   est.midi_note = midi;
   est.cents_off = cents;
-  est.confidence = static_cast<float>(std::clamp(1.0 - cmndf[tau_found], 0.0, 1.0));
+  est.confidence = static_cast<float>(std::clamp(1.0 - cmndf_[tau_found], 0.0, 1.0));
   est.note_name = std::string(kNotes[note_idx]) + std::to_string(octave);
   return est;
+}
+
+// -------------------------------------------------------- StereoPitchShifter
+
+StereoPitchShifter::StereoPitchShifter()
+    : buf_l_(kBufFrames, 0.0f), buf_r_(kBufFrames, 0.0f) {}
+
+void StereoPitchShifter::reset() {
+  std::fill(buf_l_.begin(), buf_l_.end(), 0.0f);
+  std::fill(buf_r_.begin(), buf_r_.end(), 0.0f);
+  write_pos_ = 0;
+  phase_ = 0.0;
+}
+
+float StereoPitchShifter::read_interp(size_t ch, double delay_samples) const {
+  const auto& buf = (ch == 0) ? buf_l_ : buf_r_;
+  constexpr size_t mask = kBufFrames - 1;
+  double pos = static_cast<double>(write_pos_) - delay_samples;
+  int64_t i0 = static_cast<int64_t>(std::floor(pos));
+  float frac = static_cast<float>(pos - static_cast<double>(i0));
+  size_t a = static_cast<size_t>(i0) & mask;
+  size_t b = static_cast<size_t>(i0 + 1) & mask;
+  return buf[a] * (1.0f - frac) + buf[b] * frac;
+}
+
+void StereoPitchShifter::process(const float* in_stereo,
+                                 float* out_stereo,
+                                 size_t frames,
+                                 double pitch_ratio) {
+  if (!in_stereo || !out_stereo || frames == 0) return;
+  pitch_ratio = std::clamp(pitch_ratio, 0.4, 2.5);
+  const bool bypass = std::abs(pitch_ratio - 1.0) < 1e-4;
+  constexpr size_t mask = kBufFrames - 1;
+  const double win = static_cast<double>(kWindowFrames);
+  const double dp = std::abs(1.0 - pitch_ratio) / win;
+
+  for (size_t i = 0; i < frames; ++i) {
+    float in_l = sanitize(in_stereo[i * 2]);
+    float in_r = sanitize(in_stereo[i * 2 + 1]);
+    buf_l_[write_pos_ & mask] = in_l;
+    buf_r_[write_pos_ & mask] = in_r;
+
+    if (bypass) {
+      out_stereo[i * 2] = in_l;
+      out_stereo[i * 2 + 1] = in_r;
+      ++write_pos_;
+      continue;
+    }
+
+    double p1 = phase_;
+    double p2 = phase_ + 0.5;
+    if (p2 >= 1.0) p2 -= 1.0;
+
+    // For pitch_ratio > 1 (pitch up): delay sweeps down from win -> 0 as p goes 0 -> 1.
+    // For pitch_ratio < 1 (pitch down): delay sweeps up from 0 -> win as p goes 0 -> 1.
+    double d1 = (pitch_ratio > 1.0) ? ((1.0 - p1) * win) : (p1 * win);
+    double d2 = (pitch_ratio > 1.0) ? ((1.0 - p2) * win) : (p2 * win);
+    // Keep safe minimum 2-sample offset from write cursor
+    d1 += 2.0;
+    d2 += 2.0;
+
+    float w1 = 0.5f * (1.0f - static_cast<float>(std::cos(2.0 * kPi * p1)));
+    float w2 = 0.5f * (1.0f - static_cast<float>(std::cos(2.0 * kPi * p2)));
+
+    float l = read_interp(0, d1) * w1 + read_interp(0, d2) * w2;
+    float r = read_interp(1, d1) * w1 + read_interp(1, d2) * w2;
+
+    out_stereo[i * 2] = l;
+    out_stereo[i * 2 + 1] = r;
+
+    ++write_pos_;
+    phase_ += dp;
+    if (phase_ >= 1.0) phase_ -= 1.0;
+  }
 }
 
 // -------------------------------------------------------------- MicProcessor

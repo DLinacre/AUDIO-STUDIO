@@ -23,6 +23,11 @@ double now_ms_steady() {
   return duration_cast<duration<double, std::milli>>(steady_clock::now().time_since_epoch()).count();
 }
 
+int64_t now_i64_steady_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 void resample_stereo_offline(const float* src,
                              size_t src_frames,
                              uint32_t src_sr,
@@ -106,6 +111,17 @@ const char* endpoint_state_name(EndpointState s) {
   }
 }
 
+const char* calibration_state_name(CalibrationState s) {
+  switch (s) {
+    case CalibrationState::Idle: return "idle";
+    case CalibrationState::Capturing: return "capturing";
+    case CalibrationState::Measured: return "measured";
+    case CalibrationState::Failed: return "failed";
+    case CalibrationState::Cancelled: return "cancelled";
+    default: return "idle";
+  }
+}
+
 bool decode_audio_file(const std::string& path,
                        uint32_t target_sr,
                        std::vector<float>& out_stereo,
@@ -151,7 +167,6 @@ bool decode_audio_file(const std::string& path,
     to_stereo_interleaved(pcm, static_cast<size_t>(total_frames), channels, raw_stereo);
     drflac_free(pcm, nullptr);
   } else {
-    // Fallback probe: try WAV -> MP3 -> FLAC by content header
     drwav_uint64 wf = 0;
     if (float* pcm = drwav_open_file_and_read_pcm_frames_f32(path.c_str(), &channels, &sr, &wf, nullptr)) {
       to_stereo_interleaved(pcm, static_cast<size_t>(wf), channels, raw_stereo);
@@ -181,8 +196,6 @@ bool decode_audio_file(const std::string& path,
 }
 
 std::vector<float> generate_sync_test_chime(uint32_t sample_rate) {
-  // Two crisp harmonic chime pulses (L-only pulse, R-only pulse, then stereo phase-check pulse)
-  // so the user can verify both stereo separation and multi-speaker zero-echo phase lock!
   size_t total = static_cast<size_t>(sample_rate * 0.65);
   std::vector<float> out(total * 2, 0.0f);
   for (size_t i = 0; i < total; ++i) {
@@ -198,7 +211,7 @@ std::vector<float> generate_sync_test_chime(uint32_t sample_rate) {
     } else if (t >= 0.44 && t < 0.62) {
       double lt = t - 0.44;
       double env = std::sin(kPi * (lt / 0.18));
-      float mono = static_cast<float>(0.35 * env * std::sin(2.0 * kPi * 1318.51 * lt));
+      float mono = static_cast<float>(0.30 * env * std::sin(2.0 * kPi * 1318.51 * lt));
       s_l = s_r = mono;
     }
     out[i * 2] = s_l;
@@ -207,11 +220,23 @@ std::vector<float> generate_sync_test_chime(uint32_t sample_rate) {
   return out;
 }
 
-// ---------------------------------------------------------------- AudioEngine
+// ----------------------------------------------------------------- AudioEngine
 
-AudioEngine::AudioEngine() {
-  primary_clock_.reset(48000.0);
-  mic_proc_.init(48000);
+AudioEngine::AudioEngine()
+    : loopback_scratch_(kScratchFrames * 2, 0.0f),
+      transport_mix_scratch_(kScratchFrames * 2, 0.0f),
+      transport_out_scratch_(kScratchFrames * 2, 0.0f),
+      mic_ring_buf_(kMicRingFrames * 2, 0.0f),
+      mic_proc_scratch_(kScratchFrames * 2, 0.0f),
+      mic_pitch_buf_(4096, 0.0f),
+      rec_ring_buf_(kRecRingFrames * 2, 0.0f) {
+  dist_slots_cache_.reserve(32);
+  uint32_t sr = engine_sr_atomic_.load();
+  primary_clock_.reset(sr);
+  mic_proc_.init(sr);
+  pitch_detector_.set_sample_rate(sr);
+  last_pitch_.note_name = "--";
+  cal_status_.message = "Ready to calibrate.";
 }
 
 AudioEngine::~AudioEngine() {
@@ -219,52 +244,71 @@ AudioEngine::~AudioEngine() {
 }
 
 void AudioEngine::set_mode(EngineMode mode) {
-  std::lock_guard<std::mutex> lock(mu_);
-  mode_ = mode;
+  mode_atomic_.store(static_cast<int>(mode));
+  auto list = snapshot_slots();
+  for (const auto& s : list) {
+    std::lock_guard<std::mutex> lock(s->mu);
+    s->primed = false;
+  }
 }
 
 EngineMode AudioEngine::mode() const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return mode_;
+  return static_cast<EngineMode>(mode_atomic_.load());
 }
 
 void AudioEngine::set_paused(bool paused) {
-  std::lock_guard<std::mutex> lock(mu_);
-  paused_ = paused;
+  paused_atomic_.store(paused);
 }
 
 bool AudioEngine::is_paused() const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return paused_;
+  return paused_atomic_.load();
+}
+
+uint32_t AudioEngine::engine_sample_rate() const {
+  return engine_sr_atomic_.load();
 }
 
 void AudioEngine::set_primary_device(const std::string& id) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(primary_mu_);
   selected_primary_id_ = id;
 }
 
 std::string AudioEngine::selected_primary_device() const {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(primary_mu_);
   return selected_primary_id_;
 }
 
-AudioEngine::EndpointSlot* AudioEngine::find_or_create_slot_locked(const std::string& id) {
-  for (auto& s : slots_) {
-    if (s->cfg.id == id) return s.get();
+std::shared_ptr<AudioEngine::EndpointSlot> AudioEngine::find_slot(const std::string& id) const {
+  std::lock_guard<std::mutex> lock(slots_mu_);
+  for (const auto& s : slots_) {
+    if (s->cfg.id == id) return s;
   }
-  auto slot = std::make_unique<EndpointSlot>();
+  return nullptr;
+}
+
+std::shared_ptr<AudioEngine::EndpointSlot> AudioEngine::find_or_create_slot(const std::string& id) {
+  std::lock_guard<std::mutex> lock(slots_mu_);
+  for (const auto& s : slots_) {
+    if (s->cfg.id == id) return s;
+  }
+  auto slot = std::make_shared<EndpointSlot>();
+  uint32_t sr = engine_sr_atomic_.load();
   slot->cfg.id = id;
-  slot->clock.reset(engine_sr_);
+  slot->clock.reset(sr);
   slot->controller.reset(960.0);
-  slot->resampler.reset(engine_sr_);
-  EndpointSlot* ptr = slot.get();
-  slots_.push_back(std::move(slot));
-  return ptr;
+  slot->resampler.reset(sr);
+  slots_.push_back(slot);
+  return slot;
+}
+
+std::vector<std::shared_ptr<AudioEngine::EndpointSlot>> AudioEngine::snapshot_slots() const {
+  std::lock_guard<std::mutex> lock(slots_mu_);
+  return slots_;
 }
 
 void AudioEngine::upsert_endpoint_config(const OutputEndpointConfig& cfg) {
-  std::lock_guard<std::mutex> lock(mu_);
-  EndpointSlot* slot = find_or_create_slot_locked(cfg.id);
+  auto slot = find_or_create_slot(cfg.id);
+  std::lock_guard<std::mutex> lock(slot->mu);
   bool newly_enabled = (!slot->cfg.enabled && cfg.enabled);
   slot->cfg = cfg;
   if (newly_enabled) {
@@ -273,17 +317,23 @@ void AudioEngine::upsert_endpoint_config(const OutputEndpointConfig& cfg) {
 }
 
 std::vector<OutputEndpointConfig> AudioEngine::get_endpoint_configs() const {
-  std::lock_guard<std::mutex> lock(mu_);
+  auto list = snapshot_slots();
   std::vector<OutputEndpointConfig> out;
-  out.reserve(slots_.size());
-  for (const auto& s : slots_) out.push_back(s->cfg);
+  out.reserve(list.size());
+  for (const auto& s : list) {
+    std::lock_guard<std::mutex> lock(s->mu);
+    out.push_back(s->cfg);
+  }
   return out;
 }
 
 void AudioEngine::remove_endpoint(const std::string& id) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(slots_mu_);
   slots_.erase(std::remove_if(slots_.begin(), slots_.end(),
-                              [&](const std::unique_ptr<EndpointSlot>& s) { return s->cfg.id == id; }),
+                              [&](const std::shared_ptr<EndpointSlot>& s) {
+                                std::lock_guard<std::mutex> sl(s->mu);
+                                return s->cfg.id == id;
+                              }),
                slots_.end());
 }
 
@@ -293,11 +343,7 @@ bool AudioEngine::load_track(const std::string& track_id,
                              const std::string& instrumental_path) {
   std::vector<float> orig;
   std::string err;
-  uint32_t sr = 48000;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    sr = engine_sr_;
-  }
+  uint32_t sr = engine_sr_atomic_.load();
   if (!decode_audio_file(original_path, sr, orig, &err)) {
     record_engine_error(err);
     return false;
@@ -322,69 +368,75 @@ bool AudioEngine::load_track(const std::string& track_id,
   t->instrumental_stereo = std::move(inst);
   t->has_instrumental = has_inst;
 
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(transport_mu_);
   track_ = std::move(t);
   transport_cursor_frames_ = 0.0;
   transport_playing_ = false;
+  pitch_shifter_.reset();
   return true;
 }
 
 void AudioEngine::unload_track() {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(transport_mu_);
   transport_playing_ = false;
   transport_cursor_frames_ = 0.0;
   track_.reset();
+  pitch_shifter_.reset();
 }
 
 void AudioEngine::transport_play() {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(transport_mu_);
   if (track_) transport_playing_ = true;
 }
 
 void AudioEngine::transport_pause() {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(transport_mu_);
   transport_playing_ = false;
 }
 
 void AudioEngine::transport_seek_ms(double pos_ms) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(transport_mu_);
   if (!track_) return;
   double f = std::max(0.0, pos_ms * static_cast<double>(track_->sample_rate) / 1000.0);
   double max_f = static_cast<double>(track_->frame_count());
   transport_cursor_frames_ = std::min(f, max_f);
+  pitch_shifter_.reset();
 }
 
 void AudioEngine::set_playback_speed(double speed) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(transport_mu_);
   playback_speed_ = std::clamp(speed, 0.5, 2.0);
 }
 
 void AudioEngine::set_pitch_semitones(int semitones) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(transport_mu_);
   pitch_semitones_ = std::clamp(semitones, -12, 12);
 }
 
 void AudioEngine::set_vocal_mix(VocalMixMode mode, float mix_level) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(transport_mu_);
   vocal_mode_ = mode;
   vocal_mix_level_ = std::clamp(mix_level, 0.0f, 1.0f);
 }
 
 void AudioEngine::set_master_volume(float vol, bool muted) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(transport_mu_);
   master_volume_ = std::clamp(vol, 0.0f, 1.5f);
   master_muted_ = muted;
 }
 
 void AudioEngine::trigger_sync_test_tone() {
-  std::lock_guard<std::mutex> lock(mu_);
-  overlay_stereo_ = generate_sync_test_chime(engine_sr_);
+  uint32_t sr = engine_sr_atomic_.load();
+  auto chime = generate_sync_test_chime(sr);
+  std::lock_guard<std::mutex> lock(transport_mu_);
+  overlay_stereo_ = std::move(chime);
   overlay_cursor_ = 0;
 }
 
 void AudioEngine::trigger_calibration_probe() {
-  std::lock_guard<std::mutex> lock(mu_);
-  std::vector<float> probe = AcousticCalibrator::generate_probe(engine_sr_, 0.35);
+  uint32_t sr = engine_sr_atomic_.load();
+  std::vector<float> probe = AcousticCalibrator::generate_probe(sr, 0.35);
+  std::lock_guard<std::mutex> lock(transport_mu_);
   overlay_stereo_.resize(probe.size() * 2);
   for (size_t i = 0; i < probe.size(); ++i) {
     overlay_stereo_[i * 2] = probe[i];
@@ -393,36 +445,160 @@ void AudioEngine::trigger_calibration_probe() {
   overlay_cursor_ = 0;
 }
 
+bool AudioEngine::start_calibration(const std::string& target_endpoint_id,
+                                    const std::string& mic_device_id,
+                                    std::string* err_out) {
+  if (target_endpoint_id.empty()) {
+    if (err_out) *err_out = "Target endpoint id is required for calibration.";
+    return false;
+  }
+  uint32_t sr = engine_sr_atomic_.load();
+  std::vector<float> probe = AcousticCalibrator::generate_probe(sr, 0.35);
+
+  {
+    std::lock_guard<std::mutex> clock(cal_mu_);
+    cal_sr_ = sr;
+    cal_probe_ = probe;
+    cal_record_buf_.clear();
+    cal_record_buf_.reserve(static_cast<size_t>(sr * 1.35));
+    cal_target_samples_ = static_cast<size_t>(sr * 1.15);
+    cal_started_ms_ = now_i64_steady_ms();
+
+    cal_status_.state = CalibrationState::Capturing;
+    cal_status_.target_endpoint_id = target_endpoint_id;
+    cal_status_.mic_device_id = mic_device_id;
+    cal_status_.valid = false;
+    cal_status_.delay_ms = 0.0;
+    cal_status_.peak_correlation = 0.0;
+    cal_status_.message = "Playing reference chirp and capturing microphone response...";
+    calibrating_atomic_.store(true);
+  }
+
+  {
+    std::lock_guard<std::mutex> tlock(transport_mu_);
+    overlay_stereo_.resize(probe.size() * 2);
+    for (size_t i = 0; i < probe.size(); ++i) {
+      overlay_stereo_[i * 2] = probe[i];
+      overlay_stereo_[i * 2 + 1] = probe[i];
+    }
+    overlay_cursor_ = 0;
+  }
+  return true;
+}
+
+void AudioEngine::cancel_calibration() {
+  calibrating_atomic_.store(false);
+  std::lock_guard<std::mutex> clock(cal_mu_);
+  cal_record_buf_.clear();
+  cal_status_.state = CalibrationState::Cancelled;
+  cal_status_.valid = false;
+  cal_status_.message = "Calibration cancelled.";
+}
+
+CalibrationStatus AudioEngine::get_calibration_status() const {
+  std::lock_guard<std::mutex> clock(cal_mu_);
+  if (cal_status_.state == CalibrationState::Capturing) {
+    int64_t elapsed = now_i64_steady_ms() - cal_started_ms_;
+    if (elapsed > 2800 && cal_record_buf_.empty()) {
+      CalibrationStatus timed_out = cal_status_;
+      timed_out.state = CalibrationState::Failed;
+      timed_out.valid = false;
+      timed_out.message = "No microphone input received. Check selected microphone and Windows mic permissions.";
+      return timed_out;
+    }
+  }
+  return cal_status_;
+}
+
+bool AudioEngine::is_calibrating() const {
+  return calibrating_atomic_.load();
+}
+
+std::string AudioEngine::active_calibration_mic_id() const {
+  std::lock_guard<std::mutex> clock(cal_mu_);
+  return cal_status_.mic_device_id;
+}
+
 void AudioEngine::set_mic_enabled(bool enabled) {
-  std::lock_guard<std::mutex> lock(mu_);
+  mic_enabled_atomic_.store(enabled);
+  std::lock_guard<std::mutex> lock(mic_mu_);
   mic_enabled_ = enabled;
   if (!enabled) {
-    mic_ring_.clear();
+    mic_ring_write_ = 0;
+    mic_ring_read_ = 0;
+    mic_pitch_count_ = 0;
     last_pitch_ = PitchEstimate{};
     last_pitch_.note_name = "--";
   }
 }
 
+bool AudioEngine::is_mic_enabled() const {
+  return mic_enabled_atomic_.load();
+}
+
 void AudioEngine::set_mic_params(MicFxMode mode, float gain, float reverb_mix, float gate_thresh) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(mic_mu_);
   mic_proc_.set_mode(mode);
   mic_proc_.set_gain(gain);
   mic_proc_.set_reverb_mix(reverb_mix);
   mic_proc_.set_noise_gate(gate_thresh);
 }
 
-bool AudioEngine::start_recording(const std::string& wav_path, std::string* err_out) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (wav_writer_) {
-    drwav_uninit(static_cast<drwav*>(wav_writer_));
-    delete static_cast<drwav*>(wav_writer_);
-    wav_writer_ = nullptr;
+void AudioEngine::rec_writer_loop() {
+  std::vector<float> local_buf(4096 * 2, 0.0f);
+  while (true) {
+    size_t frames_to_write = 0;
+    void* writer = nullptr;
+    {
+      std::unique_lock<std::mutex> lock(rec_mu_);
+      rec_cv_.wait_for(lock, std::chrono::milliseconds(40), [&]() {
+        return rec_thread_stop_ || rec_ring_read_ != rec_ring_write_;
+      });
+      if (rec_thread_stop_ && rec_ring_read_ == rec_ring_write_) {
+        break;
+      }
+      writer = wav_writer_;
+      size_t avail = (rec_ring_write_ >= rec_ring_read_)
+                         ? (rec_ring_write_ - rec_ring_read_)
+                         : (kRecRingFrames - rec_ring_read_ + rec_ring_write_);
+      frames_to_write = std::min(avail, size_t(4096));
+      for (size_t i = 0; i < frames_to_write; ++i) {
+        size_t idx = ((rec_ring_read_ + i) % kRecRingFrames) * 2;
+        local_buf[i * 2] = rec_ring_buf_[idx];
+        local_buf[i * 2 + 1] = rec_ring_buf_[idx + 1];
+      }
+      rec_ring_read_ = (rec_ring_read_ + frames_to_write) % kRecRingFrames;
+    }
+    if (writer && frames_to_write > 0) {
+      drwav_write_pcm_frames(static_cast<drwav*>(writer), frames_to_write, local_buf.data());
+    }
   }
+}
+
+void AudioEngine::write_recording_ring(const float* stereo, size_t frames) {
+  std::lock_guard<std::mutex> lock(rec_mu_);
+  if (!recording_active_ || !wav_writer_ || !stereo || frames == 0) return;
+  for (size_t i = 0; i < frames; ++i) {
+    size_t next_w = (rec_ring_write_ + 1) % kRecRingFrames;
+    if (next_w == rec_ring_read_) {
+      rec_ring_read_ = (rec_ring_read_ + 1) % kRecRingFrames;  // drop oldest sample instead of blocking audio thread
+    }
+    rec_ring_buf_[rec_ring_write_ * 2] = stereo[i * 2];
+    rec_ring_buf_[rec_ring_write_ * 2 + 1] = stereo[i * 2 + 1];
+    rec_ring_write_ = next_w;
+  }
+  rec_cv_.notify_one();
+}
+
+bool AudioEngine::start_recording(const std::string& wav_path, std::string* err_out) {
+  stop_recording();
+
+  uint32_t sr = engine_sr_atomic_.load();
   drwav_data_format fmt{};
   fmt.container = drwav_container_riff;
   fmt.format = DR_WAVE_FORMAT_IEEE_FLOAT;
   fmt.channels = 2;
-  fmt.sampleRate = engine_sr_;
+  fmt.sampleRate = sr;
   fmt.bitsPerSample = 32;
 
   auto* writer = new drwav();
@@ -431,72 +607,111 @@ bool AudioEngine::start_recording(const std::string& wav_path, std::string* err_
     if (err_out) *err_out = "Unable to open recording WAV file for writing: " + wav_path;
     return false;
   }
+
+  std::lock_guard<std::mutex> lock(rec_mu_);
   wav_writer_ = writer;
   recording_active_ = true;
   recording_path_ = wav_path;
+  rec_ring_read_ = 0;
+  rec_ring_write_ = 0;
+  rec_thread_stop_ = false;
+  rec_thread_ = std::thread([this]() { rec_writer_loop(); });
   return true;
 }
 
 void AudioEngine::stop_recording() {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (wav_writer_) {
-    drwav_uninit(static_cast<drwav*>(wav_writer_));
-    delete static_cast<drwav*>(wav_writer_);
+  std::thread join_target;
+  void* writer_to_close = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(rec_mu_);
+    recording_active_ = false;
+    rec_thread_stop_ = true;
+    rec_cv_.notify_all();
+    join_target = std::move(rec_thread_);
+  }
+  if (join_target.joinable()) join_target.join();
+  {
+    std::lock_guard<std::mutex> lock(rec_mu_);
+    writer_to_close = wav_writer_;
     wav_writer_ = nullptr;
   }
-  recording_active_ = false;
+  if (writer_to_close) {
+    drwav_uninit(static_cast<drwav*>(writer_to_close));
+    delete static_cast<drwav*>(writer_to_close);
+  }
 }
 
 void AudioEngine::update_primary_capture_info(const std::string& id,
                                               const std::string& name,
                                               const AudioFormat& fmt,
                                               double endpoint_latency_ms) {
-  std::lock_guard<std::mutex> lock(mu_);
-  bool sr_changed = (fmt.sample_rate > 0 && fmt.sample_rate != engine_sr_);
-  active_primary_id_ = id;
-  active_primary_name_ = name;
-  primary_format_ = fmt;
-  primary_latency_ms_ = endpoint_latency_ms;
+  bool sr_changed = false;
+  uint32_t new_sr = engine_sr_atomic_.load();
+  {
+    std::lock_guard<std::mutex> lock(primary_mu_);
+    sr_changed = (fmt.sample_rate > 0 && fmt.sample_rate != new_sr);
+    active_primary_id_ = id;
+    active_primary_name_ = name;
+    primary_format_ = fmt;
+    primary_latency_ms_ = endpoint_latency_ms;
+    if (sr_changed) {
+      new_sr = fmt.sample_rate;
+      engine_sr_atomic_.store(new_sr);
+      primary_clock_.reset(new_sr);
+    }
+  }
   if (sr_changed) {
-    engine_sr_ = fmt.sample_rate;
-    primary_clock_.reset(engine_sr_);
-    mic_proc_.init(engine_sr_);
-    pitch_detector_.set_sample_rate(engine_sr_);
-    for (auto& s : slots_) {
-      s->resampler.reset(s->format.sample_rate > 0 ? s->format.sample_rate : engine_sr_);
+    {
+      std::lock_guard<std::mutex> mlock(mic_mu_);
+      mic_proc_.init(new_sr);
+      pitch_detector_.set_sample_rate(new_sr);
+    }
+    auto list = snapshot_slots();
+    for (const auto& s : list) {
+      std::lock_guard<std::mutex> slock(s->mu);
+      s->resampler.reset(s->format.sample_rate > 0 ? s->format.sample_rate : new_sr);
       s->primed = false;
     }
   }
 }
 
 void AudioEngine::push_primary_clock_sample(uint64_t device_pos, uint64_t clock_freq, uint64_t qpc_ns) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(primary_mu_);
   primary_clock_.push_sample(device_pos, clock_freq, qpc_ns);
 }
 
-void AudioEngine::distribute_stereo_to_slots_locked(const float* stereo,
-                                                    size_t frames,
-                                                    uint32_t source_sr,
-                                                    bool is_silent) {
-  // Compute slowest enabled Bluetooth/endpoint delay in StudioTransport mode so wired
-  // speakers can also be delayed to match slower Bluetooth speakers!
+void AudioEngine::distribute_stereo_to_slots(const float* stereo,
+                                             size_t frames,
+                                             uint32_t source_sr,
+                                             bool is_silent,
+                                             const std::string& primary_id) {
+  {
+    std::lock_guard<std::mutex> lock(slots_mu_);
+    dist_slots_cache_.assign(slots_.begin(), slots_.end());  // reuses preallocated capacity!
+  }
+  EngineMode cur_mode = mode();
+
+  // First pass (brief per-slot read): find slowest enabled pipeline latency in StudioTransport
   double max_pipeline_ms = 0.0;
-  if (mode_ == EngineMode::StudioTransport) {
-    for (const auto& s : slots_) {
+  if (cur_mode == EngineMode::StudioTransport) {
+    for (const auto& s : dist_slots_cache_) {
+      std::lock_guard<std::mutex> sl(s->mu);
       if (!s->cfg.enabled) continue;
       double p = s->endpoint_latency_ms + s->cfg.bluetooth_latency_ms;
       if (p > max_pipeline_ms) max_pipeline_ms = p;
     }
   }
 
-  for (auto& s : slots_) {
+  // Second pass: push into each slot independently under its own mutex (0 heap allocations!)
+  for (const auto& s : dist_slots_cache_) {
+    std::lock_guard<std::mutex> sl(s->mu);
     if (!s->cfg.enabled) continue;
-    if (mode_ == EngineMode::LoopbackMirror && s->cfg.id == active_primary_id_) continue;
+    if (cur_mode == EngineMode::LoopbackMirror && s->cfg.id == primary_id) continue;
 
     uint32_t out_sr = s->format.sample_rate > 0 ? s->format.sample_rate : source_sr;
-    double base_target_ms = 20.0;  // 20 ms jitter cushion (midpoint) for 10-20ms WASAPI packets
+    double base_target_ms = 20.0;
     double extra_delay_ms = 0.0;
-    if (mode_ == EngineMode::StudioTransport) {
+    if (cur_mode == EngineMode::StudioTransport) {
       double my_pipeline = s->endpoint_latency_ms + s->cfg.bluetooth_latency_ms;
       extra_delay_ms = std::max(0.0, max_pipeline_ms - my_pipeline) + s->cfg.user_offset_ms;
       extra_delay_ms = std::clamp(extra_delay_ms, 0.0, 1000.0);
@@ -510,23 +725,19 @@ void AudioEngine::distribute_stereo_to_slots_locked(const float* stereo,
     if (!s->primed) {
       s->resampler.reset(out_sr);
       s->controller.reset(target_in_frames);
-      // Pre-roll target_in_frames of silence so initial pull has zero startup underrun
       size_t pre_frames = static_cast<size_t>(std::llround(target_in_frames));
       if (pre_frames > 0) {
-        std::vector<float> zeros(pre_frames * 2, 0.0f);
-        s->resampler.push(zeros.data(), pre_frames);
+        s->resampler.push_silence(pre_frames);  // zero-alloc pre-roll!
       }
       s->primed = true;
     }
 
     if (is_silent) {
-      scratch_stereo_.assign(frames * 2, 0.0f);
-      s->resampler.push(scratch_stereo_.data(), frames);
+      s->resampler.push_silence(frames);
     } else {
       s->resampler.push(stereo, frames);
     }
 
-    // Check for catastrophic runaway buffer (e.g. after Windows sleep or BT stall)
     double max_allowed = target_in_frames + static_cast<double>(source_sr) * 0.25;
     if (s->resampler.buffered_frames() > max_allowed) {
       s->resampler.seek_buffered_delay(target_in_frames);
@@ -540,49 +751,61 @@ void AudioEngine::push_loopback_audio(const uint8_t* raw_data,
                                       const AudioFormat& fmt,
                                       bool is_silent,
                                       uint64_t /*qpc_ns*/) {
-  if (frames == 0) return;
-  std::lock_guard<std::mutex> lock(mu_);
-  if (paused_) return;
+  if (frames == 0 || paused_atomic_.load()) return;
 
-  total_capture_frames_ += frames;
-  scratch_stereo_.resize(frames * 2);
+  total_capture_frames_atomic_.fetch_add(frames);
 
-  if (is_silent || !raw_data) {
-    std::fill(scratch_stereo_.begin(), scratch_stereo_.end(), 0.0f);
-  } else {
-    if (!convert_to_stereo_float(raw_data, frames, fmt, scratch_stereo_.data())) {
-      std::fill(scratch_stereo_.begin(), scratch_stereo_.end(), 0.0f);
-      ++engine_errors_;
-      last_engine_error_ = "Unsupported loopback audio format";
+  // Use preallocated scratch buffer (clamp oversized driver glitch bursts cleanly)
+  size_t use_frames = std::min(frames, kScratchFrames);
+  float* buf = nullptr;
+  {
+    std::lock_guard<std::mutex> plock(primary_mu_);
+    buf = loopback_scratch_.data();
+    if (is_silent || !raw_data) {
+      std::fill(buf, buf + use_frames * 2, 0.0f);
+    } else {
+      if (!convert_to_stereo_float(raw_data, use_frames, fmt, buf)) {
+        std::fill(buf, buf + use_frames * 2, 0.0f);
+        engine_errors_atomic_.fetch_add(1);
+        last_engine_error_ = "Unsupported loopback audio format";
+      }
     }
-  }
 
-  // Mix in any one-shot sync test tone / calibration probe
-  if (overlay_cursor_ < overlay_stereo_.size()) {
-    size_t avail = (overlay_stereo_.size() - overlay_cursor_) / 2;
-    size_t n = std::min(frames, avail);
-    for (size_t i = 0; i < n; ++i) {
-      scratch_stereo_[i * 2] += overlay_stereo_[overlay_cursor_ + i * 2];
-      scratch_stereo_[i * 2 + 1] += overlay_stereo_[overlay_cursor_ + i * 2 + 1];
+    // Mix in any one-shot sync test tone / calibration probe
+    {
+      std::lock_guard<std::mutex> tlock(transport_mu_);
+      if (overlay_cursor_ < overlay_stereo_.size()) {
+        size_t avail = (overlay_stereo_.size() - overlay_cursor_) / 2;
+        size_t n = std::min(use_frames, avail);
+        for (size_t i = 0; i < n; ++i) {
+          buf[i * 2] += overlay_stereo_[overlay_cursor_ + i * 2];
+          buf[i * 2 + 1] += overlay_stereo_[overlay_cursor_ + i * 2 + 1];
+        }
+        overlay_cursor_ += n * 2;
+        is_silent = false;
+      }
     }
-    overlay_cursor_ += n * 2;
-    is_silent = false;
-  }
 
-  fft_.push_stereo(scratch_stereo_.data(), frames, is_silent);
-  fft_.update(now_ms_steady());
+    {
+      std::lock_guard<std::mutex> flock(fft_mu_);
+      fft_.push_stereo(buf, use_frames, is_silent);
+      fft_.update(now_ms_steady());
+    }
 
-  if (mode_ == EngineMode::LoopbackMirror) {
-    distribute_stereo_to_slots_locked(scratch_stereo_.data(), frames, fmt.sample_rate, is_silent);
+    if (mode() == EngineMode::LoopbackMirror) {
+      // Distribute under local buf pointer while holding primary_mu_ so loopback_scratch_ isn't overwritten
+      distribute_stereo_to_slots(buf, use_frames, fmt.sample_rate, is_silent, active_primary_id_);
+    }
   }
 }
 
 void AudioEngine::render_transport_mix_locked(float* out_stereo, size_t frames) {
   std::fill(out_stereo, out_stereo + frames * 2, 0.0f);
 
-  if (track_ && transport_playing_ && !paused_) {
-    double pitch_factor = std::pow(2.0, static_cast<double>(pitch_semitones_) / 12.0);
-    double step = playback_speed_ * pitch_factor;
+  if (track_ && transport_playing_ && !paused_atomic_.load()) {
+    // Playback cursor speed depends ONLY on playback_speed_ (never pitch_semitones_!),
+    // so song duration is completely independent of pitch adjustment.
+    double step = playback_speed_;
     size_t total = track_->frame_count();
 
     float orig_w = 1.0f;
@@ -601,6 +824,8 @@ void AudioEngine::render_transport_mix_locked(float* out_stereo, size_t frames) 
     }
 
     const float gain = master_muted_ ? 0.0f : master_volume_;
+    float* mix_buf = transport_mix_scratch_.data();
+    size_t rendered = 0;
     for (size_t i = 0; i < frames; ++i) {
       if (transport_cursor_frames_ + 1.0 >= static_cast<double>(total)) {
         transport_playing_ = false;
@@ -622,21 +847,36 @@ void AudioEngine::render_transport_mix_locked(float* out_stereo, size_t frames) 
         r += ir * inst_w;
       }
 
-      out_stereo[i * 2] = l * gain;
-      out_stereo[i * 2 + 1] = r * gain;
+      mix_buf[i * 2] = l * gain;
+      mix_buf[i * 2 + 1] = r * gain;
       transport_cursor_frames_ += step;
+      ++rendered;
     }
+    if (rendered < frames) {
+      std::fill(mix_buf + rendered * 2, mix_buf + frames * 2, 0.0f);
+    }
+
+    // Apply independent pitch shifting: compensate speed-induced pitch shift (1/playback_speed_)
+    // AND apply requested semitone shift while keeping exact frame count 1:1.
+    double target_pitch = std::pow(2.0, static_cast<double>(pitch_semitones_) / 12.0) / std::max(0.5, playback_speed_);
+    pitch_shifter_.process(mix_buf, out_stereo, frames, target_pitch);
   }
 
-  // Mix processed microphone audio on the exact same transport output
-  if (mic_enabled_ && !mic_ring_.empty()) {
-    size_t avail = mic_ring_.size() / 2;
-    size_t n = std::min(frames, avail);
-    for (size_t i = 0; i < n; ++i) {
-      out_stereo[i * 2] += mic_ring_[i * 2];
-      out_stereo[i * 2 + 1] += mic_ring_[i * 2 + 1];
+  // Mix processed microphone audio from preallocated circular ring
+  {
+    std::lock_guard<std::mutex> mlock(mic_mu_);
+    if (mic_enabled_ && mic_ring_read_ != mic_ring_write_) {
+      size_t avail = (mic_ring_write_ >= mic_ring_read_)
+                         ? (mic_ring_write_ - mic_ring_read_)
+                         : (kMicRingFrames - mic_ring_read_ + mic_ring_write_);
+      size_t n = std::min(frames, avail);
+      for (size_t i = 0; i < n; ++i) {
+        size_t idx = ((mic_ring_read_ + i) % kMicRingFrames) * 2;
+        out_stereo[i * 2] += mic_ring_buf_[idx];
+        out_stereo[i * 2 + 1] += mic_ring_buf_[idx + 1];
+      }
+      mic_ring_read_ = (mic_ring_read_ + n) % kMicRingFrames;
     }
-    mic_ring_.erase(mic_ring_.begin(), mic_ring_.begin() + static_cast<ptrdiff_t>(n * 2));
   }
 
   // Mix test chime / calibration probe
@@ -652,47 +892,97 @@ void AudioEngine::render_transport_mix_locked(float* out_stereo, size_t frames) 
 }
 
 void AudioEngine::step_studio_transport(size_t frames, uint64_t /*qpc_ns*/) {
-  if (frames == 0) return;
-  std::lock_guard<std::mutex> lock(mu_);
-  if (mode_ != EngineMode::StudioTransport) return;
+  if (frames == 0 || mode() != EngineMode::StudioTransport) return;
 
-  scratch_stereo_.resize(frames * 2);
-  render_transport_mix_locked(scratch_stereo_.data(), frames);
-
+  size_t use_frames = std::min(frames, kScratchFrames);
   bool silent = true;
-  for (float s : scratch_stereo_) {
-    if (std::abs(s) > 1e-6f) { silent = false; break; }
-  }
+  float* out_buf = nullptr;
+  {
+    std::lock_guard<std::mutex> tlock(transport_mu_);
+    out_buf = transport_out_scratch_.data();
+    render_transport_mix_locked(out_buf, use_frames);
+    for (size_t i = 0; i < use_frames * 2; ++i) {
+      if (std::abs(out_buf[i]) > 1e-6f) { silent = false; break; }
+    }
+    if (!silent) write_recording_ring(out_buf, use_frames);
 
-  if (recording_active_ && wav_writer_) {
-    drwav_write_pcm_frames(static_cast<drwav*>(wav_writer_), frames, scratch_stereo_.data());
-  }
+    {
+      std::lock_guard<std::mutex> flock(fft_mu_);
+      fft_.push_stereo(out_buf, use_frames, silent);
+      fft_.update(now_ms_steady());
+    }
 
-  fft_.push_stereo(scratch_stereo_.data(), frames, silent);
-  fft_.update(now_ms_steady());
-  distribute_stereo_to_slots_locked(scratch_stereo_.data(), frames, engine_sr_, silent);
+    static const std::string kNoPrimary;
+    distribute_stereo_to_slots(out_buf, use_frames, engine_sr_atomic_.load(), silent, kNoPrimary);
+  }
 }
 
 void AudioEngine::push_mic_audio(const float* mono_samples, size_t frames) {
   if (!mono_samples || frames == 0) return;
-  std::lock_guard<std::mutex> lock(mu_);
-  if (!mic_enabled_) return;
 
-  std::vector<float> proc_stereo(frames * 2);
-  mic_proc_.process(mono_samples, proc_stereo.data(), frames);
-  mic_ring_.insert(mic_ring_.end(), proc_stereo.begin(), proc_stereo.end());
-  // Cap mic ring at 100 ms to keep latency low
-  size_t max_floats = (engine_sr_ / 10) * 2;
-  if (mic_ring_.size() > max_floats) {
-    mic_ring_.erase(mic_ring_.begin(), mic_ring_.begin() + static_cast<ptrdiff_t>(mic_ring_.size() - max_floats));
+  // 1. Feed acoustic calibration buffer if calibrating (does not require mic FX enabled!)
+  if (calibrating_atomic_.load()) {
+    std::lock_guard<std::mutex> clock(cal_mu_);
+    if (cal_status_.state == CalibrationState::Capturing) {
+      size_t remain = (cal_target_samples_ > cal_record_buf_.size())
+                          ? (cal_target_samples_ - cal_record_buf_.size())
+                          : 0;
+      size_t copy_n = std::min(frames, remain);
+      cal_record_buf_.insert(cal_record_buf_.end(), mono_samples, mono_samples + copy_n);
+      if (cal_record_buf_.size() >= cal_target_samples_) {
+        CalibrationResult res = AcousticCalibrator::measure_delay(cal_probe_, cal_record_buf_, cal_sr_, 600.0, 0.35);
+        cal_status_.valid = res.valid;
+        cal_status_.delay_ms = res.delay_ms;
+        cal_status_.peak_correlation = res.peak_correlation;
+        if (res.valid) {
+          cal_status_.state = CalibrationState::Measured;
+          cal_status_.message = res.message;
+        } else {
+          cal_status_.state = CalibrationState::Failed;
+          cal_status_.message = "Microphone could not detect reference chirp (" + res.message + ").";
+        }
+        calibrating_atomic_.store(false);
+      }
+    }
   }
 
-  mic_pitch_buf_.insert(mic_pitch_buf_.end(), mono_samples, mono_samples + frames);
-  if (mic_pitch_buf_.size() >= 2048) {
-    if (mic_pitch_buf_.size() > 4096) {
-      mic_pitch_buf_.erase(mic_pitch_buf_.begin(), mic_pitch_buf_.begin() + static_cast<ptrdiff_t>(mic_pitch_buf_.size() - 2048));
+  // 2. Live karaoke mic FX + pitch detection (zero heap allocation in steady state)
+  std::lock_guard<std::mutex> lock(mic_mu_);
+  if (!mic_enabled_) return;
+
+  size_t use_frames = std::min(frames, kScratchFrames);
+  mic_proc_.process(mono_samples, mic_proc_scratch_.data(), use_frames);
+
+  // Keep mic ring latency <= 100ms
+  size_t max_ring = std::min<size_t>(kMicRingFrames - 1, engine_sr_atomic_.load() / 10);
+  for (size_t i = 0; i < use_frames; ++i) {
+    size_t next_w = (mic_ring_write_ + 1) % kMicRingFrames;
+    if (next_w == mic_ring_read_) {
+      mic_ring_read_ = (mic_ring_read_ + 1) % kMicRingFrames;
     }
-    last_pitch_ = pitch_detector_.detect(mic_pitch_buf_.data(), mic_pitch_buf_.size());
+    mic_ring_buf_[mic_ring_write_ * 2] = mic_proc_scratch_[i * 2];
+    mic_ring_buf_[mic_ring_write_ * 2 + 1] = mic_proc_scratch_[i * 2 + 1];
+    mic_ring_write_ = next_w;
+  }
+  size_t cur_fill = (mic_ring_write_ >= mic_ring_read_)
+                        ? (mic_ring_write_ - mic_ring_read_)
+                        : (kMicRingFrames - mic_ring_read_ + mic_ring_write_);
+  if (cur_fill > max_ring) {
+    mic_ring_read_ = (mic_ring_read_ + (cur_fill - max_ring)) % kMicRingFrames;
+  }
+
+  // Rolling 2048-sample pitch detection window
+  for (size_t i = 0; i < use_frames; ++i) {
+    if (mic_pitch_count_ < mic_pitch_buf_.size()) {
+      mic_pitch_buf_[mic_pitch_count_++] = mono_samples[i];
+    } else {
+      std::memmove(mic_pitch_buf_.data(), mic_pitch_buf_.data() + 1,
+                   (mic_pitch_buf_.size() - 1) * sizeof(float));
+      mic_pitch_buf_.back() = mono_samples[i];
+    }
+  }
+  if (mic_pitch_count_ >= 2048) {
+    last_pitch_ = pitch_detector_.detect(mic_pitch_buf_.data() + (mic_pitch_count_ - 2048), 2048);
   }
 }
 
@@ -705,8 +995,8 @@ void AudioEngine::update_endpoint_runtime(const std::string& id,
                                           uint64_t qpc_ns,
                                           double current_hw_padding_ms,
                                           const std::string& error_msg) {
-  std::lock_guard<std::mutex> lock(mu_);
-  EndpointSlot* slot = find_or_create_slot_locked(id);
+  auto slot = find_or_create_slot(id);
+  std::lock_guard<std::mutex> lock(slot->mu);
   slot->state = state;
   if (fmt.is_valid()) {
     if (slot->format_configured && slot->format.sample_rate != fmt.sample_rate) {
@@ -728,8 +1018,8 @@ void AudioEngine::update_endpoint_runtime(const std::string& id,
 }
 
 void AudioEngine::record_endpoint_recovery(const std::string& id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  EndpointSlot* slot = find_or_create_slot_locked(id);
+  auto slot = find_or_create_slot(id);
+  std::lock_guard<std::mutex> lock(slot->mu);
   ++slot->recovery_events;
   slot->primed = false;
 }
@@ -741,109 +1031,146 @@ bool AudioEngine::pull_endpoint_audio(const std::string& id,
                                       const AudioFormat& out_fmt,
                                       bool* out_is_silent) {
   if (frames == 0 || !out_raw) return false;
-  std::lock_guard<std::mutex> lock(mu_);
 
-  EndpointSlot* slot = find_or_create_slot_locked(id);
-  if (!slot->primed) {
+  auto slot = find_slot(id);
+  if (!slot) {
     std::memset(out_raw, 0, frames * out_fmt.block_align());
     if (out_is_silent) *out_is_silent = true;
     return true;
   }
-  uint32_t src_sr = (mode_ == EngineMode::LoopbackMirror && primary_format_.sample_rate > 0)
-                        ? primary_format_.sample_rate
-                        : engine_sr_;
+
+  // Snapshot primary clock ratios briefly without blocking other endpoints
+  EngineMode cur_mode = mode();
+  uint32_t eng_sr = engine_sr_atomic_.load();
+  uint32_t src_sr = eng_sr;
+  double primary_norm_rate = 1.0;
+  if (cur_mode == EngineMode::LoopbackMirror) {
+    std::lock_guard<std::mutex> plock(primary_mu_);
+    if (primary_format_.sample_rate > 0) src_sr = primary_format_.sample_rate;
+    if (primary_clock_.is_locked()) {
+      primary_norm_rate = primary_clock_.measured_rate() / primary_clock_.nominal_rate();
+    }
+  }
+
+  std::lock_guard<std::mutex> sl(slot->mu);
+  if (!slot->primed || !slot->cfg.is_connected) {
+    std::memset(out_raw, 0, frames * out_fmt.block_align());
+    if (out_is_silent) *out_is_silent = true;
+    return true;
+  }
+
+  size_t use_frames = std::min(frames, EndpointSlot::kRenderScratchFrames);
   uint32_t dst_sr = out_fmt.sample_rate > 0 ? out_fmt.sample_rate : src_sr;
   double nominal_ratio = static_cast<double>(src_sr) / static_cast<double>(dst_sr);
-
-  double primary_norm_rate = (mode_ == EngineMode::LoopbackMirror && primary_clock_.is_locked())
-                                 ? (primary_clock_.measured_rate() / primary_clock_.nominal_rate())
-                                 : 1.0;
   double sec_norm_rate = slot->clock.is_locked()
                              ? (slot->clock.measured_rate() / slot->clock.nominal_rate())
                              : 1.0;
   double skew_ratio = primary_norm_rate / sec_norm_rate;
 
   double midpoint_buffered = slot->resampler.buffered_frames() -
-                             0.5 * static_cast<double>(frames) * nominal_ratio * skew_ratio;
+                             0.5 * static_cast<double>(use_frames) * nominal_ratio * skew_ratio;
   double ratio = slot->controller.update(dt_s, nominal_ratio, skew_ratio, midpoint_buffered);
 
-  std::vector<float> tmp_stereo(frames * 2, 0.0f);
-  bool ok = slot->resampler.render(tmp_stereo.data(), frames, ratio, slot->cfg.dsp);
+  // Zero-allocation render into preallocated slot->render_scratch!
+  float* tmp_stereo = slot->render_scratch.data();
+  bool ok = slot->resampler.render(tmp_stereo, use_frames, ratio, slot->cfg.dsp);
 
-  bool silent = slot->cfg.dsp.muted || paused_;
+  bool silent = slot->cfg.dsp.muted || paused_atomic_.load();
   if (!silent) {
     silent = true;
-    for (float v : tmp_stereo) {
-      if (std::abs(v) > 1e-7f) { silent = false; break; }
+    for (size_t i = 0; i < use_frames * 2; ++i) {
+      if (std::abs(tmp_stereo[i]) > 1e-7f) { silent = false; break; }
     }
   }
   if (out_is_silent) *out_is_silent = silent;
 
-  convert_from_stereo_float(tmp_stereo.data(), frames, out_fmt, out_raw);
+  convert_from_stereo_float(tmp_stereo, use_frames, out_fmt, out_raw);
+  if (frames > use_frames) {
+    std::memset(out_raw + use_frames * out_fmt.block_align(), 0,
+                (frames - use_frames) * out_fmt.block_align());
+  }
   return ok;
 }
 
 void AudioEngine::set_cpu_usage(double pct) {
-  std::lock_guard<std::mutex> lock(mu_);
-  cpu_usage_pct_ = std::clamp(pct, 0.0, 100.0);
+  cpu_usage_atomic_.store(std::clamp(pct, 0.0, 100.0));
 }
 
 void AudioEngine::record_engine_error(const std::string& err) {
-  std::lock_guard<std::mutex> lock(mu_);
-  ++engine_errors_;
+  engine_errors_atomic_.fetch_add(1);
+  std::lock_guard<std::mutex> lock(primary_mu_);
   last_engine_error_ = err;
 }
 
 EngineDiagnostics AudioEngine::get_diagnostics() const {
-  std::lock_guard<std::mutex> lock(mu_);
   EngineDiagnostics d;
-  d.mode = mode_;
-  d.paused = paused_;
-  d.sample_rate = engine_sr_;
-  d.primary_device_id = active_primary_id_;
-  d.primary_device_name = active_primary_name_;
-  d.primary_format = primary_format_;
-  d.primary_drift_ppm = primary_clock_.drift_ppm();
-  d.primary_latency_ms = primary_latency_ms_;
-  d.cpu_usage_pct = cpu_usage_pct_;
-  d.peak_left = fft_.peak_l;
-  d.peak_right = fft_.peak_r;
-  d.total_capture_frames = total_capture_frames_;
-  d.engine_errors = engine_errors_;
-  d.last_engine_error = last_engine_error_;
+  d.mode = mode();
+  d.paused = paused_atomic_.load();
+  d.sample_rate = engine_sr_atomic_.load();
+  d.cpu_usage_pct = cpu_usage_atomic_.load();
+  d.total_capture_frames = total_capture_frames_atomic_.load();
+  d.engine_errors = engine_errors_atomic_.load();
 
-  d.transport_loaded = (track_ != nullptr);
-  d.transport_playing = transport_playing_;
-  d.transport_pos_ms = track_
-                           ? (transport_cursor_frames_ * 1000.0 / static_cast<double>(track_->sample_rate))
-                           : 0.0;
-  d.transport_duration_ms = track_ ? track_->duration_ms() : 0.0;
-  d.playback_speed = playback_speed_;
-  d.pitch_semitones = pitch_semitones_;
-  d.vocal_mode = vocal_mode_;
-  d.vocal_mix_level = vocal_mix_level_;
-  d.master_volume = master_volume_;
-  d.master_muted = master_muted_;
+  {
+    std::lock_guard<std::mutex> plock(primary_mu_);
+    d.primary_device_id = active_primary_id_;
+    d.primary_device_name = active_primary_name_;
+    d.primary_format = primary_format_;
+    d.primary_drift_ppm = primary_clock_.drift_ppm();
+    d.primary_latency_ms = primary_latency_ms_;
+    d.last_engine_error = last_engine_error_;
+  }
 
-  d.mic_enabled = mic_enabled_;
-  d.recording_active = recording_active_;
-  d.recording_path = recording_path_;
-  d.mic_pitch = last_pitch_;
+  {
+    std::lock_guard<std::mutex> tlock(transport_mu_);
+    d.transport_loaded = (track_ != nullptr);
+    d.transport_playing = transport_playing_;
+    d.transport_pos_ms = track_
+                             ? (transport_cursor_frames_ * 1000.0 / static_cast<double>(track_->sample_rate))
+                             : 0.0;
+    d.transport_duration_ms = track_ ? track_->duration_ms() : 0.0;
+    d.playback_speed = playback_speed_;
+    d.pitch_semitones = pitch_semitones_;
+    d.vocal_mode = vocal_mode_;
+    d.vocal_mix_level = vocal_mix_level_;
+    d.master_volume = master_volume_;
+    d.master_muted = master_muted_;
+  }
 
-  d.receiving_audio = fft_.is_receiving_audio;
-  d.sub_bass = fft_.sub_bass;
-  d.low_mid = fft_.low_mid;
-  d.vocal_mid = fft_.vocal_mid;
-  d.high_treble = fft_.high_treble;
-  d.beat_pulse = fft_.beat_pulse;
-  d.estimated_bpm = fft_.estimated_bpm;
-  d.spectrum.assign(fft_.spectrum, fft_.spectrum + FftAnalyzer::kSpectrumBins);
+  {
+    std::lock_guard<std::mutex> mlock(mic_mu_);
+    d.mic_enabled = mic_enabled_;
+    d.mic_pitch = last_pitch_;
+  }
 
-  for (const auto& s : slots_) {
+  {
+    std::lock_guard<std::mutex> rlock(rec_mu_);
+    d.recording_active = recording_active_;
+    d.recording_path = recording_path_;
+  }
+
+  {
+    std::lock_guard<std::mutex> flock(fft_mu_);
+    d.peak_left = fft_.peak_l;
+    d.peak_right = fft_.peak_r;
+    d.receiving_audio = fft_.is_receiving_audio;
+    d.sub_bass = fft_.sub_bass;
+    d.low_mid = fft_.low_mid;
+    d.vocal_mid = fft_.vocal_mid;
+    d.high_treble = fft_.high_treble;
+    d.beat_pulse = fft_.beat_pulse;
+    d.estimated_bpm = fft_.estimated_bpm;
+    d.spectrum.assign(fft_.spectrum, fft_.spectrum + FftAnalyzer::kSpectrumBins);
+  }
+
+  auto list = snapshot_slots();
+  d.endpoints.reserve(list.size());
+  for (const auto& s : list) {
+    std::lock_guard<std::mutex> sl(s->mu);
     OutputEndpointDiagnostics ed;
     ed.id = s->cfg.id;
     ed.name = s->cfg.name;
-    ed.is_primary = (s->cfg.id == active_primary_id_) || s->cfg.is_primary;
+    ed.is_primary = (s->cfg.id == d.primary_device_id) || s->cfg.is_primary;
     ed.is_bluetooth = s->cfg.is_bluetooth;
     ed.is_hands_free = s->cfg.is_hands_free;
     ed.is_connected = s->cfg.is_connected;
@@ -853,7 +1180,7 @@ EngineDiagnostics AudioEngine::get_diagnostics() const {
     ed.clock_frequency_hz = s->clock.clock_frequency();
     ed.drift_ppm = s->clock.drift_ppm();
     ed.buffer_depth_ms = s->format.sample_rate > 0
-                             ? (s->resampler.buffered_frames() * 1000.0 / static_cast<double>(engine_sr_)) + s->hw_padding_ms
+                             ? (s->resampler.buffered_frames() * 1000.0 / static_cast<double>(d.sample_rate)) + s->hw_padding_ms
                              : 0.0;
     ed.underruns = s->resampler.underrun_count();
     ed.overruns = s->resampler.recovery_count();

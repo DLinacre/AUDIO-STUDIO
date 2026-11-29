@@ -303,16 +303,27 @@
                 <button class="btn btn-ghost" id="modeLoopbackBtn">System Loopback Mirror</button>
                 <button class="btn btn-ghost" id="modeTransportBtn">Studio Transport</button>
                 <button class="btn btn-ghost" id="syncToneBtn">Play Sync Test Chime</button>
-                <button class="btn btn-ghost" id="calibrateBtn">Calibration Probe</button>
               </div>
             </div>
             <div id="discoveredBtBanner" class="bt-discovery-strip">
               Scanning connected Bluetooth &amp; system audio endpoints...
             </div>
+            <div class="bt-discovery-strip" style="margin-top:10px; display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end;">
+              <label style="min-width:190px;">Calibration Output
+                <select id="calTargetSelect"></select>
+              </label>
+              <label style="min-width:190px;">Microphone Input
+                <select id="calMicSelect"></select>
+              </label>
+              <button class="btn btn-primary btn-sm" id="calibrateBtn">Measure Mic Offset</button>
+              <button class="btn btn-ghost btn-sm" id="calCancelBtn">Cancel</button>
+              <button class="btn btn-ghost btn-sm" id="calApplyBtn" disabled>Apply Measured Offset</button>
+              <span class="mono" id="calStatusText" style="flex:1 1 220px;">Calibration: idle (requires active microphone near speaker)</span>
+            </div>
             <p class="hint" style="margin-top:10px;">
               Default DSP is <strong>Natural Flat Bypass (100% unity gain, Stereo L+R, Hearing Clarity OFF, Mono Blend OFF)</strong>.
               Hardware clock drift is continuously tracked via ASRC resampling across mixed sample rates.
-              If a Bluetooth device exposes both <em>Stereo (A2DP)</em> and <em>Hands-Free AG</em>, always enable the Stereo endpoint for full-fidelity music.
+              Note: <em>System Loopback Mirror</em> captures the OS mix (cannot retroactively delay the OS primary path); use <em>Studio Transport</em> for single-clock multi-speaker delay alignment. Bluetooth stack driver latencies are estimates &mdash; use <em>Measure Mic Offset</em> for acoustic verification.
             </p>
           </div>
           <div id="endpointsContainer" class="stack"></div>
@@ -490,6 +501,24 @@
               </label>
             </div>
             <p class="hint" id="copilotProbeInfo">Probing local Ollama / llama.cpp / Windows Speech / Whisper availability...</p>
+            <div class="form-grid" style="margin-bottom:12px;">
+              <label>Local AI Backend
+                <select id="copilotBackendSelect">
+                  <option value="diagnostic_only">Offline Diagnostic Only (Zero Network)</option>
+                  <option value="ollama">Ollama (Local HTTP)</option>
+                  <option value="llama_cpp">llama.cpp server (OpenAI Local HTTP)</option>
+                </select>
+              </label>
+              <label>Local Loopback Endpoint
+                <input type="text" id="copilotEndpointInput" placeholder="http://127.0.0.1:11434" />
+              </label>
+              <label>Model (optional / installed)
+                <input type="text" id="copilotModelInput" placeholder="e.g. qwen3.5:0.8b" />
+              </label>
+              <div style="display:flex; align-items:flex-end;">
+                <button class="btn btn-ghost btn-sm" id="copilotSaveCfgBtn">Save Local AI Config</button>
+              </div>
+            </div>
             <div class="btn-row" style="flex-wrap:wrap; margin-bottom:10px;">
               <button class="btn btn-ghost copilot-q" data-q="Why is my Bluetooth speaker behind the main speaker?">Bluetooth behind?</button>
               <button class="btn btn-ghost copilot-q" data-q="Why does this sound distorted?">Sound distorted?</button>

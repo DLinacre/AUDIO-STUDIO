@@ -3,11 +3,13 @@
 #include "../src/karaoke/vocal_processor.h"
 #include "../src/library/library.h"
 #include "../src/server/studio_server.h"
+#include "../src/win/desktop_lyrics.h"
 #include "../third_party/dr_libs/dr_wav.h"
 
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <vector>
 
@@ -293,8 +295,226 @@ void test_server_security_and_api(const std::string& tmp_dir) {
     CHECK(ir.status == 200);
     CHECK(ir.content_type == "image/jpeg");
   }
+  // 11. Acoustic calibration API (idle, reject premature apply, start + cancel)
+  {
+    studio::server::HttpRequest st_req{"GET", "/api/routing/calibrate/status", "", {{"host", host}, {"x-studio-token", srv.token()}}, ""};
+    auto sr = srv.handle_http_request(st_req);
+    CHECK(sr.status == 200);
+    CHECK(sr.body.find("\"state\":\"idle\"") != std::string::npos);
+
+    studio::server::HttpRequest bad_apply{"POST", "/api/routing/calibrate", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                          "{\"action\":\"apply\",\"endpoint_id\":\"bt-1\"}"};
+    CHECK(srv.handle_http_request(bad_apply).status == 400);
+
+    studio::server::HttpRequest start_req{"POST", "/api/routing/calibrate", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                          "{\"action\":\"start\",\"target_endpoint_id\":\"bt-1\"}"};
+    auto str = srv.handle_http_request(start_req);
+    CHECK(str.status == 200);
+    CHECK(str.body.find("\"state\":\"capturing\"") != std::string::npos);
+
+    studio::server::HttpRequest can_req{"POST", "/api/routing/calibrate", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                        "{\"action\":\"cancel\"}"};
+    auto cr = srv.handle_http_request(can_req);
+    CHECK(cr.status == 200);
+    CHECK(cr.body.find("\"state\":\"cancelled\"") != std::string::npos);
+  }
 
   srv.stop();
+}
+
+void test_desktop_lyrics_smtc_timing(const std::string& tmp_dir) {
+  std::cout << "-- Testing Priority 2: SMTC Lyric Timing, Untimed Safety & Track Changes --\n";
+  studio::audio::AudioEngine engine;
+  studio::library::MusicLibrary lib(tmp_dir + "/smtc_lib");
+  auto st = lib.get_settings();
+  st.global_sync_offset_ms = 200;  // +200 ms global offset
+  lib.update_settings(st);
+
+  studio::win::DesktopLyricsManager mgr(engine, lib, "");
+  mgr.apply_settings(st);
+  mgr.start();
+
+  // 1. External SMTC Playing with valid LastUpdatedTime (`upd > 0`)
+  ytl::TrackInfo tr1;
+  bool need_fetch = mgr.process_smtc_json(
+      R"({"ok":1,"status":"playing","title":"Midnight City","artist":"M83","dur":243.0,"pos":10.0,"upd":1700000000000,"stale":0})",
+      1000, &tr1);
+  CHECK(need_fetch);
+  CHECK(tr1.title == "Midnight City");
+
+  ytl::Lyrics synced_lyr;
+  synced_lyr.synced = true;
+  synced_lyr.source = "lrclib";
+  synced_lyr.lines = {
+      {5000, "Line 0 at 5s"},
+      {10500, "Line 1 at 10.5s"},
+      {12500, "Line 2 at 12.5s"},
+  };
+  mgr.set_external_lyrics_result(ytl::track_key(tr1), "ready", synced_lyr);
+
+  // At t=1000: pos=10000 + global 200 = 10200 -> Line 0
+  auto s0 = mgr.get_display_snapshot(1000);
+  CHECK(s0.active && !s0.from_studio_transport && s0.playing);
+  CHECK(s0.effective_pos_ms == 10200);
+  CHECK(s0.active_index == 0);
+
+  // At t=1400 (+400 ms elapsed): pos=10600 -> Line 1
+  auto s1 = mgr.get_display_snapshot(1400);
+  CHECK(s1.effective_pos_ms == 10600);
+  CHECK(s1.active_index == 1);
+
+  // Per-track offset +1900 ms -> 10600 + 1900 = 12500 -> Line 2
+  int new_off = mgr.adjust_active_offset_ms(1900);
+  CHECK(new_off == 1900);
+  auto s2 = mgr.get_display_snapshot(1400);
+  CHECK(s2.effective_pos_ms == 12500);
+  CHECK(s2.active_index == 2);
+
+  // 2. Paused & Buffering ("changing"): position must NOT advance over time
+  mgr.process_smtc_json(
+      R"({"ok":1,"status":"paused","title":"Midnight City","artist":"M83","dur":243.0,"pos":15.0,"upd":1700000005000,"stale":0})",
+      2000, nullptr);
+  auto sp = mgr.get_display_snapshot(9000);  // 7s later while paused!
+  CHECK(!sp.playing);
+  CHECK(sp.effective_pos_ms == 15000 + 200 + 1900);
+
+  // 3. Stale or missing timeline (`stale: 1` or `upd: 0`): do NOT invent playback extrapolation
+  mgr.process_smtc_json(
+      R"({"ok":1,"status":"playing","title":"Midnight City","artist":"M83","dur":243.0,"pos":20.0,"upd":0,"stale":0})",
+      3000, nullptr);
+  auto sno_upd = mgr.get_display_snapshot(8000);
+  CHECK(!sno_upd.playing);
+  CHECK(sno_upd.effective_pos_ms == 20000 + 200 + 1900);
+
+  // 4. Track change MUST immediately clear old track's lyrics
+  ytl::TrackInfo tr2;
+  bool changed = mgr.process_smtc_json(
+      R"({"ok":1,"status":"playing","title":"Starlight","artist":"Muse","dur":240.0,"pos":1.0,"upd":1700000010000,"stale":0})",
+      4000, &tr2);
+  CHECK(changed);
+  auto sc = mgr.get_display_snapshot(4000);
+  CHECK(sc.lyrics.lines.empty());
+  CHECK(sc.context.lyrics_state == "searching");
+  CHECK(sc.active_index == -1);
+
+  // 5. Untimed lyrics MUST keep active_index == -1 even as position advances
+  ytl::Lyrics plain_lyr;
+  plain_lyr.synced = false;
+  plain_lyr.lines = {{0, "Far away"}, {0, "This ship has taken me"}};
+  mgr.set_external_lyrics_result(ytl::track_key(tr2), "ready", plain_lyr);
+  auto su = mgr.get_display_snapshot(12000);
+  CHECK(su.active && !su.synced && su.active_index == -1);
+
+  // 6. Stopped / Missing session ("none") clears lyrics cleanly
+  mgr.process_smtc_json(R"({"ok":1,"status":"none","title":"","artist":"","pos":0,"dur":0})", 13000, nullptr);
+  auto sn = mgr.get_display_snapshot(13000);
+  CHECK(!sn.active);
+  CHECK(sn.lyrics.lines.empty());
+  CHECK(sn.context.lyrics_state == "idle");
+
+  // 7. Studio Track override uses Studio Transport position + offset
+  mgr.set_studio_track("t1", "Studio Song", "Artist", synced_lyr, -300);
+  auto ss = mgr.get_display_snapshot(14000);
+  CHECK(ss.active && ss.from_studio_transport);
+  CHECK(ss.effective_pos_ms == 200 - 300);  // transport=0 + global 200 - track 300
+
+  mgr.stop();
+}
+
+void test_copilot_local_backends_and_security(const std::string& tmp_dir) {
+  std::cout << "-- Testing Priority 5: Local AI Backends (Ollama/llama.cpp/Offline) & Guardrails --\n";
+
+  // 1. Endpoint loopback validator blocks non-loopback / non-http URLs
+  auto ok_o = studio::copilot::parse_local_endpoint("http://127.0.0.1:11435/proxy/", 11434);
+  CHECK(ok_o.valid && ok_o.host == "127.0.0.1" && ok_o.port == 11435 && ok_o.base_path == "/proxy");
+  auto ok_l = studio::copilot::parse_local_endpoint("http://localhost:8081", 8080);
+  CHECK(ok_l.valid && ok_l.host == "localhost" && ok_l.port == 8081);
+  auto bad_remote = studio::copilot::parse_local_endpoint("https://api.example.com/v1", 8080);
+  CHECK(!bad_remote.valid);
+  auto bad_lan = studio::copilot::parse_local_endpoint("http://192.168.1.20:11434", 11434);
+  CHECK(!bad_lan.valid);
+
+  // 2. Ollama & llama.cpp payload/response parsing
+  std::vector<std::string> o_models;
+  CHECK(studio::copilot::parse_ollama_tags_response(R"({"models":[{"name":"qwen3.5:0.8b"},{"name":"llama3.2:1b"}]})", o_models));
+  CHECK(o_models.size() == 2 && o_models[0] == "qwen3.5:0.8b");
+
+  std::string o_reply;
+  CHECK(studio::copilot::parse_ollama_chat_response(R"({"message":{"role":"assistant","content":"Check Bluetooth buffer."}})", o_reply));
+  CHECK(o_reply == "Check Bluetooth buffer.");
+
+  std::vector<std::string> l_models;
+  CHECK(studio::copilot::parse_llama_cpp_models_response(R"({"data":[{"id":"qwen2.5-0.5b-instruct.gguf"}]})", l_models));
+  CHECK(l_models.size() == 1 && l_models[0] == "qwen2.5-0.5b-instruct.gguf");
+
+  std::string l_reply;
+  CHECK(studio::copilot::parse_llama_cpp_chat_response(
+      R"({"choices":[{"index":0,"message":{"role":"assistant","content":"Switch to Studio Transport."}}]})", l_reply));
+  CHECK(l_reply == "Switch to Studio Transport.");
+
+  std::string o_req = studio::copilot::build_ollama_chat_payload("qwen3.5:0.8b", "hello", false);
+  CHECK(o_req.find("\"num_gpu\":0") != std::string::npos);
+  std::string l_req = studio::copilot::build_llama_cpp_chat_payload("local-gguf", "hello");
+  CHECK(l_req.find("\"model\":\"local-gguf\"") != std::string::npos);
+
+  // 3. Offline diagnostic_only & clean fallback
+  studio::audio::AudioEngine engine;
+  studio::audio::OutputEndpointConfig ep;
+  ep.id = "bt-99";
+  ep.name = "Hallway BT";
+  ep.enabled = true;
+  ep.is_bluetooth = true;
+  ep.bluetooth_latency_ms = 140.0;
+  engine.upsert_endpoint_config(ep);
+
+  studio::library::MusicLibrary lib(tmp_dir + "/copilot_lib");
+  auto s = lib.get_settings();
+  s.copilot_enabled = true;
+  s.copilot_backend = "diagnostic_only";
+  auto det = studio::copilot::ask_copilot("Why is my Bluetooth speaker behind?", engine.get_diagnostics(), {}, s);
+  CHECK(!det.used_local_llm && det.model_used == "deterministic-diagnostics");
+  CHECK(det.answer.find("Hallway BT") != std::string::npos);
+
+  // Fallback when llama_cpp unreachable
+  s.copilot_backend = "llama_cpp";
+  s.copilot_endpoint = "http://127.0.0.1:8089";
+  auto fb = studio::copilot::ask_copilot("Why is my Bluetooth speaker behind?", engine.get_diagnostics(), {}, s);
+  CHECK(!fb.used_local_llm);
+  CHECK(fb.answer.find("127.0.0.1:8089") != std::string::npos);
+
+  // 4. Server settings reject remote AI endpoint & non-whitelisted repairs
+  studio::server::StudioServer srv(engine, lib, fs::current_path().string() + "/ui");
+  std::string host = "127.0.0.1:" + std::to_string(srv.port() ? srv.port() : 45000);
+  studio::server::HttpRequest ok_cfg{"POST", "/api/settings", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                     R"({"copilot_backend":"llama_cpp","copilot_endpoint":"http://127.0.0.1:8081","copilot_model":"qwen.gguf"})"};
+  CHECK(srv.handle_http_request(ok_cfg).status == 200);
+  CHECK(lib.get_settings().copilot_backend == "llama_cpp");
+  CHECK(lib.get_settings().copilot_endpoint == "http://127.0.0.1:8081");
+
+  studio::server::HttpRequest bad_cfg{"POST", "/api/settings", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                      R"({"copilot_backend":"ollama","copilot_endpoint":"https://cloud.example.com"})"};
+  CHECK(srv.handle_http_request(bad_cfg).status == 400);
+
+  studio::server::HttpRequest bad_rep{"POST", "/api/copilot/apply", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                      R"({"action_id":"run_powershell"})"};
+  CHECK(srv.handle_http_request(bad_rep).status == 400);
+
+  // 5. Priority 6 static traversal, sibling prefix & UI XSS hardening checks
+  studio::server::HttpRequest enc_trav{"GET", "/%2e%2e/src/main.cpp", "", {{"host", host}}, ""};
+  CHECK(srv.handle_http_request(enc_trav).status == 400);
+  studio::server::HttpRequest dir_req{"GET", "/.", "", {{"host", host}}, ""};
+  CHECK(srv.handle_http_request(dir_req).status != 200);
+
+  std::string out_safe;
+  fs::create_directories(tmp_dir + "/base");
+  fs::create_directories(tmp_dir + "/base_sibling");
+  CHECK(!studio::library::resolve_safe_child_path(tmp_dir + "/base", "../base_sibling/x.txt", out_safe));
+
+  // Verify ui/app.js contains zero unsafe innerHTML assignments
+  std::ifstream app_js(fs::current_path().string() + "/ui/app.js");
+  std::string app_src((std::istreambuf_iterator<char>(app_js)), std::istreambuf_iterator<char>());
+  CHECK(!app_src.empty());
+  CHECK(app_src.find("innerHTML") == std::string::npos);
 }
 
 }  // namespace
@@ -308,6 +528,8 @@ int main() {
   test_vocal_reduction_honesty(tmp_dir);
   test_library_and_path_security(tmp_dir);
   test_server_security_and_api(tmp_dir);
+  test_desktop_lyrics_smtc_timing(tmp_dir);
+  test_copilot_local_backends_and_security(tmp_dir);
 
   fs::remove_all(tmp_dir, ec);
   if (g_failures > 0) {

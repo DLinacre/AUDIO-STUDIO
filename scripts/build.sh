@@ -54,11 +54,17 @@ cp data/catalog.json "$PKG_DIR/data/"
 cp src/win/smtc.ps1 "$PKG_DIR/src/win/"
 cp scripts/verify_windows.ps1 "$PKG_DIR/scripts/"
 cp LICENSE THIRD_PARTY_LICENSES.md README.md VERSION "$PKG_DIR/"
-cp docs/WINDOWS_VERIFICATION.md "$PKG_DIR/docs/"
+cp docs/WINDOWS_VERIFICATION.md docs/ARCHITECTURE_AUDIO_SYNC.md "$PKG_DIR/docs/"
+
+cat > "$PKG_DIR/Launch Audio Studio.bat" <<'BAT'
+@echo off
+cd /d "%~dp0"
+start "" "%~dp0AudioStudio.exe"
+BAT
 
 (
   cd "$PKG_DIR"
-  sha256sum AudioStudio.exe ui/* data/catalog.json src/win/smtc.ps1 scripts/verify_windows.ps1 > SHA256SUMS.txt
+  sha256sum AudioStudio.exe "Launch Audio Studio.bat" ui/* data/catalog.json src/win/smtc.ps1 scripts/verify_windows.ps1 docs/* LICENSE THIRD_PARTY_LICENSES.md README.md VERSION > SHA256SUMS.txt
 )
 
 "$PYTHON_BIN" - <<'PY'

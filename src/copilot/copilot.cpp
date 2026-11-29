@@ -66,6 +66,205 @@ std::string build_diagnostic_summary(const studio::audio::EngineDiagnostics& dia
 
 }  // namespace
 
+ParsedLocalEndpoint parse_local_endpoint(const std::string& url, uint16_t default_port) {
+  ParsedLocalEndpoint res;
+  std::string s = ytl::trim(url);
+  if (s.empty()) {
+    res.valid = true;
+    res.host = "127.0.0.1";
+    res.port = default_port;
+    res.normalized_url = "http://127.0.0.1:" + std::to_string(default_port);
+    return res;
+  }
+
+  std::string sl = lower(s);
+  if (!ytl::starts_with(sl, "http://")) {
+    res.error = "Local AI endpoint must use plain http:// on loopback (127.0.0.1 or localhost).";
+    return res;
+  }
+  std::string rest = s.substr(7);
+  size_t slash = rest.find('/');
+  std::string authority = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+  std::string path = (slash == std::string::npos) ? "" : rest.substr(slash);
+  while (!path.empty() && path.back() == '/') path.pop_back();
+
+  // Strip query/fragment if present
+  size_t qpos = path.find_first_of("?#");
+  if (qpos != std::string::npos) path.resize(qpos);
+
+  std::string host;
+  uint16_t port = default_port;
+  if (!authority.empty() && authority.front() == '[') {
+    size_t rb = authority.find(']');
+    if (rb == std::string::npos) {
+      res.error = "Malformed IPv6 authority in endpoint URL.";
+      return res;
+    }
+    host = lower(authority.substr(1, rb - 1));
+    if (rb + 1 < authority.size()) {
+      if (authority[rb + 1] != ':') {
+        res.error = "Malformed port after IPv6 address.";
+        return res;
+      }
+      int p = std::atoi(authority.substr(rb + 2).c_str());
+      if (p <= 0 || p > 65535) {
+        res.error = "Endpoint port must be 1..65535.";
+        return res;
+      }
+      port = static_cast<uint16_t>(p);
+    }
+  } else {
+    size_t colon = authority.rfind(':');
+    if (colon != std::string::npos) {
+      host = lower(authority.substr(0, colon));
+      std::string pstr = authority.substr(colon + 1);
+      if (pstr.empty() || !std::all_of(pstr.begin(), pstr.end(), ::isdigit)) {
+        res.error = "Invalid endpoint port.";
+        return res;
+      }
+      int p = std::atoi(pstr.c_str());
+      if (p <= 0 || p > 65535) {
+        res.error = "Endpoint port must be 1..65535.";
+        return res;
+      }
+      port = static_cast<uint16_t>(p);
+    } else {
+      host = lower(authority);
+    }
+  }
+
+  if (host != "127.0.0.1" && host != "localhost" && host != "::1") {
+    res.error = "Non-loopback endpoints are blocked to keep diagnostics strictly local.";
+    return res;
+  }
+
+  res.valid = true;
+  res.host = (host == "::1") ? "::1" : host;
+  res.port = port;
+  res.base_path = path;
+  res.normalized_url = "http://" + (res.host == "::1" ? "[::1]" : res.host) + ":" +
+                       std::to_string(res.port) + res.base_path;
+  return res;
+}
+
+std::string build_grounded_prompt(const std::string& question,
+                                  const std::string& diagnostic_summary) {
+  std::ostringstream prompt;
+  prompt << "You are LIN4CRE Audio Studio Copilot. Answer concisely using ONLY these real diagnostic measurements. "
+         << "Never invent measurements, never claim unverified hardware tests passed, and never suggest unsafe shell commands.\n"
+         << "DIAGNOSTICS:\n" << diagnostic_summary << "\n"
+         << "USER QUESTION: " << question;
+  return prompt.str();
+}
+
+std::string build_ollama_chat_payload(const std::string& model,
+                                      const std::string& prompt,
+                                      bool use_gpu) {
+  std::ostringstream req_json;
+  req_json << "{"
+           << "\"model\":\"" << studio::library::json_escape(model) << "\","
+           << "\"stream\":false,"
+           << "\"keep_alive\":\"2m\","
+           << "\"options\":{\"num_gpu\":" << (use_gpu ? 99 : 0) << "},"
+           << "\"messages\":[{\"role\":\"user\",\"content\":\"" << studio::library::json_escape(prompt) << "\"}]"
+           << "}";
+  return req_json.str();
+}
+
+std::string build_llama_cpp_chat_payload(const std::string& model,
+                                         const std::string& prompt) {
+  std::ostringstream req_json;
+  req_json << "{";
+  if (!model.empty()) {
+    req_json << "\"model\":\"" << studio::library::json_escape(model) << "\",";
+  }
+  req_json << "\"stream\":false,"
+           << "\"temperature\":0.2,"
+           << "\"messages\":[{\"role\":\"user\",\"content\":\"" << studio::library::json_escape(prompt) << "\"}]"
+           << "}";
+  return req_json.str();
+}
+
+bool parse_ollama_tags_response(const std::string& body,
+                                std::vector<std::string>& models_out) {
+  models_out.clear();
+  ytl::JValue j;
+  if (!ytl::json_parse(body, j) || !j.is_object()) return false;
+  const auto* models = j.find("models");
+  if (!models || !models->is_array()) return false;
+  for (const auto& m : models->arr) {
+    std::string name = m.get_str("name");
+    if (!name.empty()) models_out.push_back(name);
+  }
+  return true;
+}
+
+bool parse_ollama_chat_response(const std::string& body, std::string& content_out) {
+  content_out.clear();
+  ytl::JValue j;
+  if (!ytl::json_parse(body, j) || !j.is_object()) return false;
+  const auto* msg = j.find("message");
+  if (!msg || !msg->is_object()) return false;
+  std::string content = ytl::trim(msg->get_str("content"));
+  if (content.empty()) return false;
+  content_out = content;
+  return true;
+}
+
+bool parse_llama_cpp_models_response(const std::string& body,
+                                     std::vector<std::string>& models_out) {
+  models_out.clear();
+  ytl::JValue j;
+  if (!ytl::json_parse(body, j) || !j.is_object()) return false;
+  const auto* data = j.find("data");
+  if (data && data->is_array()) {
+    for (const auto& item : data->arr) {
+      std::string id = item.get_str("id");
+      if (!id.empty()) models_out.push_back(id);
+    }
+    return true;
+  }
+  const auto* models = j.find("models");
+  if (models && models->is_array()) {
+    for (const auto& item : models->arr) {
+      std::string id = item.get_str("name");
+      if (id.empty()) id = item.get_str("model");
+      if (!id.empty()) models_out.push_back(id);
+    }
+    return true;
+  }
+  return false;
+}
+
+bool parse_llama_cpp_chat_response(const std::string& body, std::string& content_out) {
+  content_out.clear();
+  ytl::JValue j;
+  if (!ytl::json_parse(body, j) || !j.is_object()) return false;
+  const auto* choices = j.find("choices");
+  if (choices && choices->is_array() && !choices->arr.empty()) {
+    const auto* msg = choices->arr[0].find("message");
+    if (msg && msg->is_object()) {
+      std::string content = ytl::trim(msg->get_str("content"));
+      if (!content.empty()) {
+        content_out = content;
+        return true;
+      }
+    }
+    std::string text = ytl::trim(choices->arr[0].get_str("text"));
+    if (!text.empty()) {
+      content_out = text;
+      return true;
+    }
+  }
+  // Legacy llama.cpp /completion response fallback
+  std::string content = ytl::trim(j.get_str("content"));
+  if (!content.empty()) {
+    content_out = content;
+    return true;
+  }
+  return false;
+}
+
 CopilotResponse analyze_deterministic(const std::string& question,
                                       const studio::audio::EngineDiagnostics& diag,
                                       const LyricsContextInfo& lyr) {
@@ -103,10 +302,10 @@ CopilotResponse analyze_deterministic(const std::string& question,
     }
     if (diag.mode == studio::audio::EngineMode::LoopbackMirror) {
       ans << "In System Loopback Mirror mode, Windows already outputs to the primary wired speaker before Bluetooth A2DP encoding finishes (typically 40-180 ms later). "
-          << "To align wired + Bluetooth together: either switch to Studio Transport mode (which automatically delays faster wired speakers to match the slowest Bluetooth speaker), "
-          << "or select the Bluetooth speaker as Primary and add matching Timing Offset on the wired secondary speaker, or run Acoustic Calibration.\n";
+          << "To align wired + Bluetooth together: switch to Studio Transport mode (which automatically delays faster wired speakers to match the slowest Bluetooth speaker), "
+          << "or run Acoustic Mic Calibration on the Bluetooth speaker.\n";
     } else {
-      ans << "In Studio Transport mode, faster speakers are automatically delayed to match the slowest active Bluetooth pipeline latency. Adjust the speaker's Bluetooth Latency or User Offset if A2DP codec delay differs.\n";
+      ans << "In Studio Transport mode, faster speakers are automatically delayed to match the slowest active Bluetooth pipeline latency. Adjust the speaker's Bluetooth Latency or run Acoustic Mic Calibration if A2DP codec delay differs.\n";
     }
     resp.suggested_actions.push_back({
         "trigger_sync_tone",
@@ -120,7 +319,6 @@ CopilotResponse analyze_deterministic(const std::string& question,
   // 2. Distortion / clipping / format / underrun analysis
   if (asked_distort) {
     uint64_t total_underruns = 0;
-    bool eq_active = false;
     for (const auto& ep : diag.endpoints) {
       total_underruns += ep.underruns;
     }
@@ -135,7 +333,6 @@ CopilotResponse analyze_deterministic(const std::string& question,
       ans << "Master volume is boosted above 100% (" << (diag.master_volume * 100.0f) << "%), which can drive peaks into clipping. ";
     }
     ans << "For pure transparent sound, ensure Bypass DSP (Flat Studio Pass-Through) is enabled with Unity Gain (100%) and Hearing Clarity / Mono Blend turned OFF.\n";
-    (void)eq_active;
     resp.suggested_actions.push_back({
         "reset_bypass_dsp",
         "Enable True Bypass (Unity Gain, EQ Off)",
@@ -359,30 +556,54 @@ std::string winhttp_local_request(const std::wstring& host,
 
 LocalAiDiscovery probe_local_ai(const studio::library::StudioSettings& settings) {
   LocalAiDiscovery d;
-  d.ollama_endpoint = settings.copilot_endpoint.empty() ? "http://127.0.0.1:11434" : settings.copilot_endpoint;
   d.whisper_configured = !settings.whisper_exe_path.empty() && !settings.whisper_model_path.empty();
   d.speech_available = true;  // Windows SAPI 5 built-in
 
-  int st = 0;
-  std::string tags = winhttp_local_request(L"127.0.0.1", 11434, L"GET", L"/api/tags", "", 1200, &st);
-  if (st == 200 && !tags.empty()) {
-    d.ollama_reachable = true;
-    ytl::JValue j;
-    if (ytl::json_parse(tags, j) && j.is_object()) {
-      if (const auto* models = j.find("models")) {
-        if (models->is_array()) {
-          for (const auto& m : models->arr) {
-            std::string name = m.get_str("name");
-            if (!name.empty()) d.installed_models.push_back(name);
-          }
-        }
-      }
+  ParsedLocalEndpoint ollama_ep = parse_local_endpoint(
+      (settings.copilot_backend == "ollama" || settings.copilot_endpoint.empty())
+          ? settings.copilot_endpoint
+          : "http://127.0.0.1:11434",
+      11434);
+  ParsedLocalEndpoint llama_ep = parse_local_endpoint(
+      (settings.copilot_backend == "llama_cpp")
+          ? settings.copilot_endpoint
+          : "http://127.0.0.1:8080",
+      8080);
+
+  d.ollama_endpoint = ollama_ep.valid ? ollama_ep.normalized_url : "http://127.0.0.1:11434";
+  d.llama_cpp_endpoint = llama_ep.valid ? llama_ep.normalized_url : "http://127.0.0.1:8080";
+
+  // Offline diagnostic_only mode never touches any network socket.
+  if (settings.copilot_backend == "diagnostic_only") {
+    return d;
+  }
+
+  if (ollama_ep.valid) {
+    int st = 0;
+    std::string tags = winhttp_local_request(
+        ytl::utf8_to_wide(ollama_ep.host), ollama_ep.port, L"GET",
+        ytl::utf8_to_wide(ollama_ep.base_path + "/api/tags"), "", 1000, &st);
+    if (st == 200 && parse_ollama_tags_response(tags, d.installed_models)) {
+      d.ollama_reachable = true;
     }
   }
 
-  int lst = 0;
-  std::string lhealth = winhttp_local_request(L"127.0.0.1", 8080, L"GET", L"/health", "", 800, &lst);
-  if (lst == 200 && !lhealth.empty()) d.llama_cpp_reachable = true;
+  if (llama_ep.valid) {
+    int lst = 0;
+    std::string lhealth = winhttp_local_request(
+        ytl::utf8_to_wide(llama_ep.host), llama_ep.port, L"GET",
+        ytl::utf8_to_wide(llama_ep.base_path + "/health"), "", 800, &lst);
+    if (lst == 200) {
+      d.llama_cpp_reachable = true;
+      int mst = 0;
+      std::string mbody = winhttp_local_request(
+          ytl::utf8_to_wide(llama_ep.host), llama_ep.port, L"GET",
+          ytl::utf8_to_wide(llama_ep.base_path + "/v1/models"), "", 800, &mst);
+      if (mst == 200) {
+        parse_llama_cpp_models_response(mbody, d.llama_cpp_models);
+      }
+    }
+  }
   return d;
 }
 
@@ -395,44 +616,71 @@ CopilotResponse ask_copilot(const std::string& question,
     return det;
   }
 
-  std::string model = settings.copilot_model;
-  if (model.empty()) {
-    LocalAiDiscovery disc = probe_local_ai(settings);
-    if (!disc.installed_models.empty()) model = disc.installed_models.front();
-  }
-  if (model.empty()) {
-    det.answer += "\n[Local LLM not detected/configured on 127.0.0.1:11434; answered using offline deterministic diagnostics.]";
+  std::string prompt = build_grounded_prompt(question, det.diagnostic_summary);
+
+  if (settings.copilot_backend == "llama_cpp") {
+    ParsedLocalEndpoint ep = parse_local_endpoint(settings.copilot_endpoint, 8080);
+    if (!ep.valid) {
+      det.answer += "\n[Invalid llama.cpp endpoint (" + ep.error + "); answered using offline deterministic diagnostics.]";
+      return det;
+    }
+    std::string payload = build_llama_cpp_chat_payload(settings.copilot_model, prompt);
+    int st = 0;
+    std::string body = winhttp_local_request(
+        ytl::utf8_to_wide(ep.host), ep.port, L"POST",
+        ytl::utf8_to_wide(ep.base_path + "/v1/chat/completions"),
+        payload, 15000, &st);
+    std::string content;
+    if (st == 200 && parse_llama_cpp_chat_response(body, content)) {
+      det.used_local_llm = true;
+      det.model_used = settings.copilot_model.empty() ? "llama.cpp (local)" : ("llama.cpp:" + settings.copilot_model);
+      det.answer = content;
+    } else {
+      det.answer += "\n[llama.cpp endpoint " + ep.normalized_url +
+                    (st > 0 ? (" returned HTTP " + std::to_string(st)) : " unreachable") +
+                    "; answered using offline deterministic diagnostics.]";
+    }
     return det;
   }
 
-  std::ostringstream prompt;
-  prompt << "You are LIN4CRE Audio Studio Copilot. Answer concisely using ONLY these real diagnostic measurements. "
-         << "Never invent measurements or suggest unsafe commands.\n"
-         << "DIAGNOSTICS:\n" << det.diagnostic_summary << "\n"
-         << "USER QUESTION: " << question;
+  // Ollama backend (respects configured copilot_endpoint, never auto-downloads models)
+  ParsedLocalEndpoint ep = parse_local_endpoint(settings.copilot_endpoint, 11434);
+  if (!ep.valid) {
+    det.answer += "\n[Invalid Ollama endpoint (" + ep.error + "); answered using offline deterministic diagnostics.]";
+    return det;
+  }
 
-  std::ostringstream req_json;
-  req_json << "{"
-           << "\"model\":\"" << studio::library::json_escape(model) << "\","
-           << "\"stream\":false,"
-           << "\"keep_alive\":\"2m\","
-           << "\"options\":{\"num_gpu\":" << (settings.copilot_use_gpu ? 99 : 0) << "},"
-           << "\"messages\":[{\"role\":\"user\",\"content\":\"" << studio::library::json_escape(prompt.str()) << "\"}]"
-           << "}";
-
-  int st = 0;
-  std::string body = winhttp_local_request(L"127.0.0.1", 11434, L"POST", L"/api/chat",
-                                           req_json.str(), 15000, &st);
-  ytl::JValue j;
-  if (st == 200 && ytl::json_parse(body, j) && j.is_object()) {
-    if (const auto* msg = j.find("message")) {
-      std::string content = msg->get_str("content");
-      if (!content.empty()) {
-        det.used_local_llm = true;
-        det.model_used = model;
-        det.answer = content;
-      }
+  std::string model = settings.copilot_model;
+  if (model.empty()) {
+    int tst = 0;
+    std::string tags = winhttp_local_request(
+        ytl::utf8_to_wide(ep.host), ep.port, L"GET",
+        ytl::utf8_to_wide(ep.base_path + "/api/tags"), "", 1000, &tst);
+    std::vector<std::string> models;
+    if (tst == 200 && parse_ollama_tags_response(tags, models) && !models.empty()) {
+      model = models.front();
     }
+  }
+  if (model.empty()) {
+    det.answer += "\n[No local Ollama model detected at " + ep.normalized_url +
+                  "; answered using offline deterministic diagnostics.]";
+    return det;
+  }
+
+  std::string payload = build_ollama_chat_payload(model, prompt, settings.copilot_use_gpu);
+  int st = 0;
+  std::string body = winhttp_local_request(
+      ytl::utf8_to_wide(ep.host), ep.port, L"POST",
+      ytl::utf8_to_wide(ep.base_path + "/api/chat"), payload, 15000, &st);
+  std::string content;
+  if (st == 200 && parse_ollama_chat_response(body, content)) {
+    det.used_local_llm = true;
+    det.model_used = model;
+    det.answer = content;
+  } else {
+    det.answer += "\n[Ollama endpoint " + ep.normalized_url +
+                  (st > 0 ? (" returned HTTP " + std::to_string(st)) : " unreachable") +
+                  "; answered using offline deterministic diagnostics.]";
   }
   return det;
 }
@@ -462,6 +710,20 @@ bool transcribe_local_audio_whisper(const std::string& whisper_exe,
   out_lrc.clear();
   if (whisper_exe.empty() || model_path.empty() || audio_wav_path.empty()) {
     err_out = "whisper.cpp executable, model path, and audio file path are required.";
+    return false;
+  }
+  auto has_unsafe_arg_chars = [](const std::string& p) {
+    return p.find('"') != std::string::npos || p.find('\r') != std::string::npos ||
+           p.find('\n') != std::string::npos || p.find('\0') != std::string::npos;
+  };
+  if (has_unsafe_arg_chars(whisper_exe) || has_unsafe_arg_chars(model_path) || has_unsafe_arg_chars(audio_wav_path)) {
+    err_out = "Invalid characters in whisper.cpp file path.";
+    return false;
+  }
+  if (GetFileAttributesW(ytl::utf8_to_wide(whisper_exe).c_str()) == INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(ytl::utf8_to_wide(model_path).c_str()) == INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(ytl::utf8_to_wide(audio_wav_path).c_str()) == INVALID_FILE_ATTRIBUTES) {
+    err_out = "whisper.cpp executable, model, or audio file does not exist.";
     return false;
   }
   std::wstring cmd = L"\"" + ytl::utf8_to_wide(whisper_exe) + L"\" -m \"" +
@@ -521,7 +783,18 @@ bool transcribe_local_audio_whisper(const std::string& whisper_exe,
 
 LocalAiDiscovery probe_local_ai(const studio::library::StudioSettings& settings) {
   LocalAiDiscovery d;
-  d.ollama_endpoint = settings.copilot_endpoint;
+  ParsedLocalEndpoint ep_o = parse_local_endpoint(
+      (settings.copilot_backend == "ollama" || settings.copilot_endpoint.empty())
+          ? settings.copilot_endpoint
+          : "http://127.0.0.1:11434",
+      11434);
+  ParsedLocalEndpoint ep_l = parse_local_endpoint(
+      (settings.copilot_backend == "llama_cpp")
+          ? settings.copilot_endpoint
+          : "http://127.0.0.1:8080",
+      8080);
+  d.ollama_endpoint = ep_o.valid ? ep_o.normalized_url : "http://127.0.0.1:11434";
+  d.llama_cpp_endpoint = ep_l.valid ? ep_l.normalized_url : "http://127.0.0.1:8080";
   d.whisper_configured = !settings.whisper_exe_path.empty() && !settings.whisper_model_path.empty();
   d.speech_available = false;
   return d;
@@ -531,8 +804,22 @@ CopilotResponse ask_copilot(const std::string& question,
                             const studio::audio::EngineDiagnostics& diag,
                             const LyricsContextInfo& lyr,
                             const studio::library::StudioSettings& settings) {
-  (void)settings;
-  return analyze_deterministic(question, diag, lyr);
+  CopilotResponse det = analyze_deterministic(question, diag, lyr);
+  if (!settings.copilot_enabled || settings.copilot_backend == "diagnostic_only") {
+    return det;
+  }
+  if (settings.copilot_backend == "llama_cpp") {
+    ParsedLocalEndpoint ep = parse_local_endpoint(settings.copilot_endpoint, 8080);
+    det.answer += ep.valid
+        ? ("\n[llama.cpp endpoint " + ep.normalized_url + " unavailable on this host; answered using offline deterministic diagnostics.]")
+        : ("\n[Invalid llama.cpp endpoint (" + ep.error + "); answered using offline deterministic diagnostics.]");
+    return det;
+  }
+  ParsedLocalEndpoint ep = parse_local_endpoint(settings.copilot_endpoint, 11434);
+  det.answer += ep.valid
+      ? ("\n[Ollama endpoint " + ep.normalized_url + " unavailable on this host; answered using offline deterministic diagnostics.]")
+      : ("\n[Invalid Ollama endpoint (" + ep.error + "); answered using offline deterministic diagnostics.]");
+  return det;
 }
 
 #endif

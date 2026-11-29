@@ -318,6 +318,9 @@ void StudioServer::stop() {
     listen_fd_ = -1;
   }
   if (accept_thread_.joinable()) accept_thread_.join();
+  for (int i = 0; i < 150 && active_clients_.load() > 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
 }
 
 void StudioServer::accept_loop() {
@@ -329,12 +332,36 @@ void StudioServer::accept_loop() {
       if (!running_.load()) break;
       continue;
     }
+    if (active_clients_.load() >= kMaxConcurrentClients) {
+      static const char kBusy[] =
+          "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+          "Connection: close\r\nContent-Length: 42\r\n\r\n"
+          "{\"ok\":false,\"error\":\"Server busy\"}";
+      send(cfd, kBusy, sizeof(kBusy) - 1, 0);
+      close_sock(cfd);
+      continue;
+    }
+    active_clients_.fetch_add(1);
     std::thread(&StudioServer::handle_client, this, static_cast<intptr_t>(cfd)).detach();
   }
 }
 
 void StudioServer::handle_client(intptr_t sock_fd) {
+  struct ClientGuard {
+    std::atomic<int>& cnt;
+    ~ClientGuard() { cnt.fetch_sub(1); }
+  } cguard{active_clients_};
+
   sock_t fd = static_cast<sock_t>(sock_fd);
+#ifdef _WIN32
+  DWORD tv_ms = 10000;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+#else
+  timeval tv{10, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
   std::string raw;
   char buf[4096];
   size_t content_len = 0;
@@ -402,6 +429,10 @@ void StudioServer::handle_client(intptr_t sock_fd) {
 bool StudioServer::validate_security(const HttpRequest& req, std::string& reject_reason) const {
   // 1. Strict Host header validation (DNS rebinding defence)
   auto hit = req.headers.find("host");
+  if (hit == req.headers.end() && port_ > 0) {
+    reject_reason = "Missing Host header.";
+    return false;
+  }
   if (hit != req.headers.end()) {
     std::string h = ytl::to_lower_ascii(hit->second);
     std::string expected1 = "127.0.0.1:" + std::to_string(port_);
@@ -411,7 +442,7 @@ bool StudioServer::validate_security(const HttpRequest& req, std::string& reject
         reject_reason = "Invalid Host header.";
         return false;
       }
-    } else if (h != expected1 && h != expected2 && h != "127.0.0.1" && h != "localhost") {
+    } else if (h != expected1 && h != expected2) {
       reject_reason = "Invalid Host header.";
       return false;
     }
@@ -467,18 +498,23 @@ HttpResponse StudioServer::handle_http_request(const HttpRequest& req) {
 }
 
 HttpResponse StudioServer::serve_static(const HttpRequest& req) {
-  std::string rel = req.path;
+  std::string rel = url_decode(req.path);
   if (rel == "/" || rel.empty()) rel = "/index.html";
   if (rel.front() == '/') rel.erase(rel.begin());
 
-  // Block path traversal or nested traversal
-  if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos) {
+  // Block path traversal, nested traversal, or NUL bytes
+  if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos ||
+      rel.find('\0') != std::string::npos) {
     return json_error(400, "Invalid path.");
   }
 
   std::string target;
   if (!studio::library::resolve_safe_child_path(ui_dir_, rel, target)) {
     return json_error(400, "Path escapes UI directory.");
+  }
+  std::error_code ec;
+  if (!fs::is_regular_file(target, ec)) {
+    return json_error(404, "UI asset not found: " + rel);
   }
 
   std::string content = read_file_bytes(target);
@@ -579,7 +615,16 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
       if (i > 0) os << ",";
       os << spec[i];
     }
-    os << "],\"lyrics\":{"
+    auto cal = engine_.get_calibration_status();
+    os << "],\"calibration\":{"
+       << "\"state\":\"" << studio::audio::calibration_state_name(cal.state) << "\","
+       << "\"target_endpoint_id\":\"" << studio::library::json_escape(cal.target_endpoint_id) << "\","
+       << "\"mic_device_id\":\"" << studio::library::json_escape(cal.mic_device_id) << "\","
+       << "\"valid\":" << (cal.valid ? "true" : "false") << ","
+       << "\"delay_ms\":" << cal.delay_ms << ","
+       << "\"peak_correlation\":" << cal.peak_correlation << ","
+       << "\"message\":\"" << studio::library::json_escape(cal.message) << "\""
+       << "},\"lyrics\":{"
        << "\"track_title\":\"" << studio::library::json_escape(lyr.track_title) << "\","
        << "\"track_artist\":\"" << studio::library::json_escape(lyr.track_artist) << "\","
        << "\"state\":\"" << studio::library::json_escape(lyr.lyrics_state) << "\","
@@ -596,7 +641,10 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "\"media_follow_mode\":\"" << studio::library::json_escape(settings.media_follow_mode) << "\","
        << "\"font_scale\":" << settings.font_scale << ","
        << "\"theme_index\":" << settings.theme_index << ","
-       << "\"copilot_enabled\":" << (settings.copilot_enabled ? "true" : "false")
+       << "\"copilot_enabled\":" << (settings.copilot_enabled ? "true" : "false") << ","
+       << "\"copilot_backend\":\"" << studio::library::json_escape(settings.copilot_backend) << "\","
+       << "\"copilot_endpoint\":\"" << studio::library::json_escape(settings.copilot_endpoint) << "\","
+       << "\"copilot_model\":\"" << studio::library::json_escape(settings.copilot_model) << "\""
        << "}}";
     return json_resp(200, os.str());
   }
@@ -726,9 +774,87 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     return json_resp(200, "{\"ok\":true}");
   }
 
+  if (req.method == "GET" && req.path == "/api/routing/calibrate/status") {
+    auto cal = engine_.get_calibration_status();
+    std::ostringstream os;
+    os << "{\"ok\":true,"
+       << "\"state\":\"" << studio::audio::calibration_state_name(cal.state) << "\","
+       << "\"target_endpoint_id\":\"" << studio::library::json_escape(cal.target_endpoint_id) << "\","
+       << "\"mic_device_id\":\"" << studio::library::json_escape(cal.mic_device_id) << "\","
+       << "\"valid\":" << (cal.valid ? "true" : "false") << ","
+       << "\"delay_ms\":" << cal.delay_ms << ","
+       << "\"peak_correlation\":" << cal.peak_correlation << ","
+       << "\"message\":\"" << studio::library::json_escape(cal.message) << "\"}";
+    return json_resp(200, os.str());
+  }
+
   if (req.method == "POST" && req.path == "/api/routing/calibrate") {
-    engine_.trigger_calibration_probe();
-    return json_resp(200, "{\"ok\":true,\"note\":\"Calibration probe emitted; measure via acoustic mic or apply measured offset.\"}");
+    std::string action = body_json.get_str("action");
+    if (action.empty()) action = "start";
+    if (action == "cancel") {
+      engine_.cancel_calibration();
+      return json_resp(200, "{\"ok\":true,\"state\":\"cancelled\",\"note\":\"Acoustic calibration cancelled.\"}");
+    }
+    if (action == "apply") {
+      auto cal = engine_.get_calibration_status();
+      if (!cal.valid || cal.state != studio::audio::CalibrationState::Measured) {
+        return json_error(400, "No valid acoustic calibration measurement is available to apply.");
+      }
+      std::string ep_id = body_json.get_str("endpoint_id");
+      if (ep_id.empty()) ep_id = cal.target_endpoint_id;
+      auto existing = engine_.get_endpoint_configs();
+      bool found = false;
+      studio::audio::OutputEndpointConfig cfg;
+      for (const auto& e : existing) {
+        if (e.id == ep_id) { cfg = e; found = true; break; }
+      }
+      if (!found) return json_error(404, "Target calibration endpoint not found.");
+      cfg.user_offset_ms = std::clamp(cal.delay_ms, -500.0, 500.0);
+      engine_.upsert_endpoint_config(cfg);
+      auto s = library_.get_settings();
+      bool sfound = false;
+      for (auto& sep : s.endpoints) {
+        if (sep.id == ep_id) {
+          sep.user_offset_ms = cfg.user_offset_ms;
+          sfound = true;
+          break;
+        }
+      }
+      if (!sfound) {
+        studio::library::EndpointSavedConfig sep;
+        sep.id = cfg.id; sep.name = cfg.name; sep.enabled = cfg.enabled;
+        sep.is_bluetooth = cfg.is_bluetooth;
+        sep.bluetooth_latency_ms = cfg.bluetooth_latency_ms;
+        sep.user_offset_ms = cfg.user_offset_ms;
+        sep.volume = cfg.dsp.volume; sep.muted = cfg.dsp.muted;
+        sep.bypass = cfg.dsp.bypass;
+        sep.clarity_preset = static_cast<int>(cfg.dsp.clarity);
+        sep.channel_mode = static_cast<int>(cfg.dsp.channel_mode);
+        s.endpoints.push_back(std::move(sep));
+      }
+      library_.update_settings(s);
+      if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
+      std::ostringstream os;
+      os << "{\"ok\":true,\"applied_endpoint_id\":\"" << studio::library::json_escape(ep_id)
+         << "\",\"applied_offset_ms\":" << cfg.user_offset_ms << "}";
+      return json_resp(200, os.str());
+    }
+
+    // Default: start real mic acoustic calibration
+    std::string target_id = body_json.get_str("target_endpoint_id");
+    if (target_id.empty()) {
+      auto existing = engine_.get_endpoint_configs();
+      for (const auto& e : existing) {
+        if (e.enabled && !e.is_primary) { target_id = e.id; break; }
+      }
+      if (target_id.empty() && !existing.empty()) target_id = existing.front().id;
+    }
+    std::string mic_id = body_json.get_str("mic_device_id");
+    std::string err;
+    if (!engine_.start_calibration(target_id, mic_id, &err)) {
+      return json_error(400, err.empty() ? "Could not start calibration." : err);
+    }
+    return json_resp(200, "{\"ok\":true,\"state\":\"capturing\",\"note\":\"Acoustic chirp emitted; listening on selected microphone...\"}");
   }
 
   // 4. Transport Load & Control (Single Authoritative Clock)
@@ -973,11 +1099,15 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     auto ctx = bridge_.get_context ? bridge_.get_context() : fallback_ctx_;
     int track_off = bridge_.get_active_offset_ms ? bridge_.get_active_offset_ms()
                                                  : library_.get_track_offset_ms(active_pref_key_);
-    int64_t pos_ms = static_cast<int64_t>(diag.transport_pos_ms) + settings.global_sync_offset_ms + track_off;
+    int64_t pos_ms = bridge_.get_effective_pos_ms
+                         ? bridge_.get_effective_pos_ms()
+                         : (static_cast<int64_t>(diag.transport_pos_ms) + settings.global_sync_offset_ms + track_off);
     int active_idx = -1;
-    for (int i = 0; i < static_cast<int>(lyr.lines.size()); ++i) {
-      if (lyr.lines[static_cast<size_t>(i)].t_ms <= pos_ms) active_idx = i;
-      else break;
+    if (lyr.synced && !lyr.lines.empty()) {
+      for (int i = 0; i < static_cast<int>(lyr.lines.size()); ++i) {
+        if (lyr.lines[static_cast<size_t>(i)].t_ms <= pos_ms) active_idx = i;
+        else break;
+      }
     }
     std::ostringstream os;
     os << "{\"ok\":true,"
@@ -985,6 +1115,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "\"track_title\":\"" << studio::library::json_escape(ctx.track_title) << "\","
        << "\"track_artist\":\"" << studio::library::json_escape(ctx.track_artist) << "\","
        << "\"synced\":" << (lyr.synced ? "true" : "false") << ","
+       << "\"pos_ms\":" << pos_ms << ","
        << "\"track_offset_ms\":" << track_off << ","
        << "\"active_index\":" << active_idx << ","
        << "\"lines\":[";
@@ -999,16 +1130,21 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
 
   if (req.method == "POST" && req.path == "/api/lyrics/offset") {
     int delta = static_cast<int>(body_json.get_num("delta_ms", 0.0));
-    int cur = active_pref_key_.empty() ? 0 : library_.get_track_offset_ms(active_pref_key_);
-    int next_off = std::clamp(cur + delta, -60000, 60000);
-    if (!active_pref_key_.empty()) {
-      library_.set_track_offset_ms(active_pref_key_, next_off);
-    }
-    if (bridge_.set_studio_track && !active_track_id_.empty()) {
-      studio::library::TrackEntry t;
-      if (library_.get_track(active_track_id_, t)) {
-        ytl::Lyrics lyr = bridge_.get_active_lyrics ? bridge_.get_active_lyrics() : fallback_lyrics_;
-        bridge_.set_studio_track(t.id, t.title, t.artist, lyr, next_off);
+    int next_off = 0;
+    if (bridge_.adjust_active_offset_ms) {
+      next_off = bridge_.adjust_active_offset_ms(delta);
+    } else {
+      int cur = active_pref_key_.empty() ? 0 : library_.get_track_offset_ms(active_pref_key_);
+      next_off = std::clamp(cur + delta, -60000, 60000);
+      if (!active_pref_key_.empty()) {
+        library_.set_track_offset_ms(active_pref_key_, next_off);
+      }
+      if (bridge_.set_studio_track && !active_track_id_.empty()) {
+        studio::library::TrackEntry t;
+        if (library_.get_track(active_track_id_, t)) {
+          ytl::Lyrics lyr = bridge_.get_active_lyrics ? bridge_.get_active_lyrics() : fallback_lyrics_;
+          bridge_.set_studio_track(t.id, t.title, t.artist, lyr, next_off);
+        }
       }
     }
     return json_resp(200, "{\"ok\":true,\"track_offset_ms\":" + std::to_string(next_off) + "}");
@@ -1131,11 +1267,17 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
 
   // 8. Copilot & Settings
   if (req.method == "GET" && req.path == "/api/copilot/status") {
-    auto disc = studio::copilot::probe_local_ai(library_.get_settings());
+    auto s = library_.get_settings();
+    auto disc = studio::copilot::probe_local_ai(s);
     std::ostringstream os;
     os << "{\"ok\":true,"
+       << "\"backend\":\"" << studio::library::json_escape(s.copilot_backend) << "\","
+       << "\"endpoint\":\"" << studio::library::json_escape(s.copilot_endpoint) << "\","
+       << "\"model\":\"" << studio::library::json_escape(s.copilot_model) << "\","
        << "\"ollama_reachable\":" << (disc.ollama_reachable ? "true" : "false") << ","
+       << "\"ollama_endpoint\":\"" << studio::library::json_escape(disc.ollama_endpoint) << "\","
        << "\"llama_cpp_reachable\":" << (disc.llama_cpp_reachable ? "true" : "false") << ","
+       << "\"llama_cpp_endpoint\":\"" << studio::library::json_escape(disc.llama_cpp_endpoint) << "\","
        << "\"recommended_lightweight\":\"" << studio::library::json_escape(disc.recommended_lightweight_model) << "\","
        << "\"recommended_alt\":\"" << studio::library::json_escape(disc.recommended_alt_model) << "\","
        << "\"whisper_configured\":" << (disc.whisper_configured ? "true" : "false") << ","
@@ -1144,6 +1286,11 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     for (size_t i = 0; i < disc.installed_models.size(); ++i) {
       if (i > 0) os << ",";
       os << "\"" << studio::library::json_escape(disc.installed_models[i]) << "\"";
+    }
+    os << "],\"llama_cpp_models\":[";
+    for (size_t i = 0; i < disc.llama_cpp_models.size(); ++i) {
+      if (i > 0) os << ",";
+      os << "\"" << studio::library::json_escape(disc.llama_cpp_models[i]) << "\"";
     }
     os << "]}";
     return json_resp(200, os.str());
@@ -1198,7 +1345,25 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     auto s = library_.get_settings();
     if (!body_json.get_str("ui_theme").empty()) s.ui_theme = body_json.get_str("ui_theme");
     if (const auto* v = body_json.find("copilot_enabled")) s.copilot_enabled = v->b;
-    if (!body_json.get_str("copilot_model").empty()) s.copilot_model = body_json.get_str("copilot_model");
+    if (body_json.find("copilot_backend")) {
+      std::string bk = body_json.get_str("copilot_backend");
+      if (bk != "ollama" && bk != "llama_cpp" && bk != "diagnostic_only") {
+        return json_error(400, "copilot_backend must be 'diagnostic_only', 'ollama', or 'llama_cpp'.");
+      }
+      s.copilot_backend = bk;
+    }
+    if (body_json.find("copilot_endpoint")) {
+      std::string ep_url = ytl::trim(body_json.get_str("copilot_endpoint"));
+      if (!ep_url.empty()) {
+        uint16_t def_port = (s.copilot_backend == "llama_cpp") ? 8080 : 11434;
+        auto parsed = studio::copilot::parse_local_endpoint(ep_url, def_port);
+        if (!parsed.valid) return json_error(400, parsed.error);
+        s.copilot_endpoint = parsed.normalized_url;
+      } else {
+        s.copilot_endpoint.clear();
+      }
+    }
+    if (body_json.find("copilot_model")) s.copilot_model = ytl::trim(body_json.get_str("copilot_model"));
     if (const auto* v = body_json.find("copilot_use_gpu")) s.copilot_use_gpu = v->b;
     if (const auto* v = body_json.find("copilot_speech_enabled")) s.copilot_speech_enabled = v->b;
     if (const auto* v = body_json.find("global_bypass_dsp")) s.global_bypass_dsp = v->b;

@@ -1,12 +1,19 @@
 const TOKEN = window.__STUDIO_TOKEN__ || "";
 
-function esc(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+function el(tag, className = "", text = null) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== null && text !== undefined) node.textContent = String(text);
+  return node;
+}
+
+function safeExternalHttpUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    return (u.protocol === "https:" || u.protocol === "http:") ? u.href : "#";
+  } catch {
+    return "#";
+  }
 }
 
 async function api(method, path, body = null) {
@@ -113,6 +120,57 @@ function drawBars(canvasId, bins, barCountOverride = 0) {
   }
 }
 
+function updateCalibrationSelectors(endpoints, devices) {
+  const targetSel = document.getElementById("calTargetSelect");
+  const micSel = document.getElementById("calMicSelect");
+  if (targetSel) {
+    const prev = targetSel.value;
+    targetSel.textContent = "";
+    (endpoints || []).forEach(ep => {
+      const opt = document.createElement("option");
+      opt.value = ep.id;
+      opt.textContent = ep.name || ep.id;
+      targetSel.appendChild(opt);
+    });
+    if (prev && Array.from(targetSel.options).some(o => o.value === prev)) targetSel.value = prev;
+  }
+  if (micSel) {
+    const prevMic = micSel.value;
+    micSel.textContent = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Default Windows Microphone";
+    micSel.appendChild(defOpt);
+    (devices || []).filter(d => d.is_capture && d.is_active !== false).forEach(m => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.name || m.id;
+      micSel.appendChild(opt);
+    });
+    if (prevMic && Array.from(micSel.options).some(o => o.value === prevMic)) micSel.value = prevMic;
+  }
+}
+
+function renderCalibrationStatus(cal) {
+  const txt = document.getElementById("calStatusText");
+  const applyBtn = document.getElementById("calApplyBtn");
+  const cancelBtn = document.getElementById("calCancelBtn");
+  if (!txt || !cal) return;
+  if (cal.state === "capturing") {
+    txt.textContent = `Capturing acoustic chirp on microphone...`;
+  } else if (cal.state === "measured" && cal.valid) {
+    txt.textContent = `Measured: ${cal.delay_ms.toFixed(1)} ms (corr ${cal.peak_correlation.toFixed(2)}) — ready to apply`;
+  } else if (cal.state === "failed") {
+    txt.textContent = `Calibration failed: ${cal.message || "Signal not detected on microphone"}`;
+  } else if (cal.state === "cancelled") {
+    txt.textContent = `Calibration cancelled.`;
+  } else {
+    txt.textContent = cal.message || "Calibration: idle (requires active microphone near speaker)";
+  }
+  if (applyBtn) applyBtn.disabled = !(cal.state === "measured" && cal.valid);
+  if (cancelBtn) cancelBtn.disabled = (cal.state !== "capturing");
+}
+
 function renderRailDevices(endpoints, devices) {
   const list = document.getElementById("railDevicesList");
   const btBanner = document.getElementById("discoveredBtBanner");
@@ -155,43 +213,53 @@ function renderRailDevices(endpoints, devices) {
   if (diagBtEl) diagBtEl.textContent = `${btConnected.length} active / ${btRows.length} paired`;
 
   if (btBanner) {
+    btBanner.textContent = "";
     if (!btRows.length) {
-      btBanner.innerHTML = `<span><strong>Bluetooth Auto-Discovery:</strong> No Bluetooth audio devices currently detected. Pair or turn on a Bluetooth speaker and click <em>Scan Bluetooth &amp; Audio Devices</em>.</span>`;
+      const sp = el("span", "", "Bluetooth Auto-Discovery: No Bluetooth audio devices currently detected. Pair or turn on a Bluetooth speaker and click Scan Bluetooth & Audio Devices.");
+      btBanner.appendChild(sp);
     } else {
-      const names = btRows.map(b =>
-        `<span class="badge ${b.is_connected !== false ? "badge-glow" : "badge-warn"}">${esc(b.name)} (${b.is_connected !== false ? (b.is_hands_free ? "Hands-Free" : "Connected") : "Paired / Offline"})</span>`
-      ).join(" ");
-      btBanner.innerHTML = `<div><strong>Bluetooth Devices Detected (${btConnected.length} connected):</strong></div><div class="btn-row">${names}</div>`;
+      const hdr = el("div");
+      hdr.appendChild(el("strong", "", `Bluetooth Devices Detected (${btConnected.length} connected):`));
+      const row = el("div", "btn-row");
+      btRows.forEach(b => {
+        const label = `${b.name} (${b.is_connected !== false ? (b.is_hands_free ? "Hands-Free" : "Connected") : "Paired / Offline"})`;
+        row.appendChild(el("span", `badge ${b.is_connected !== false ? "badge-glow" : "badge-warn"}`, label));
+      });
+      btBanner.appendChild(hdr);
+      btBanner.appendChild(row);
     }
   }
 
   if (!list) return;
+  list.textContent = "";
   if (!rows.length) {
-    list.innerHTML = `<div class="hint">No audio outputs detected yet. Click Scan Bluetooth to probe WASAPI endpoints.</div>`;
+    list.appendChild(el("div", "hint", "No audio outputs detected yet. Click Scan Bluetooth to probe WASAPI endpoints."));
     return;
   }
 
-  list.innerHTML = "";
   rows.forEach(ep => {
-    const item = document.createElement("div");
-    item.className = "rail-dev-item";
+    const item = el("div", "rail-dev-item");
     const ledCls = ep.is_connected === false ? "led-off" : (ep.enabled ? (ep.is_bluetooth ? "led-bt" : "led-on") : "led-off");
     const tag = ep.is_bluetooth
       ? (ep.is_hands_free ? "BT Voice" : (ep.is_connected === false ? "BT Offline" : "Bluetooth"))
       : (ep.is_primary ? "Primary" : "Wired");
-    item.innerHTML = `
-      <div class="rail-dev-left">
-        <span class="led ${ledCls}"></span>
-        <div style="min-width:0;">
-          <div class="rail-dev-name" title="${esc(ep.name || ep.id)}">${esc(ep.name || ep.id)}</div>
-          <div class="rail-dev-sub">${esc(tag)} &middot; ${ep.sample_rate || 48000} Hz</div>
-        </div>
-      </div>
-      <label class="btn-row" style="flex-shrink:0;">
-        <input type="checkbox" ${ep.enabled ? "checked" : ""} ${ep.is_connected === false ? "disabled" : ""} />
-      </label>
-    `;
-    const chk = item.querySelector("input[type='checkbox']");
+
+    const left = el("div", "rail-dev-left");
+    left.appendChild(el("span", `led ${ledCls}`));
+    const meta = el("div");
+    meta.style.minWidth = "0";
+    const nameDiv = el("div", "rail-dev-name", ep.name || ep.id);
+    nameDiv.title = ep.name || ep.id;
+    meta.appendChild(nameDiv);
+    meta.appendChild(el("div", "rail-dev-sub", `${tag} · ${ep.sample_rate || 48000} Hz`));
+    left.appendChild(meta);
+
+    const lbl = el("label", "btn-row");
+    lbl.style.flexShrink = "0";
+    const chk = el("input");
+    chk.type = "checkbox";
+    chk.checked = !!ep.enabled;
+    chk.disabled = ep.is_connected === false;
     chk.addEventListener("change", e => {
       api("POST", "/api/routing/endpoint", { id: ep.id, enabled: e.target.checked })
         .then(() => {
@@ -200,108 +268,141 @@ function renderRailDevices(endpoints, devices) {
         })
         .catch(err => showToast(err.message, true));
     });
+    lbl.appendChild(chk);
+
+    item.appendChild(left);
+    item.appendChild(lbl);
     list.appendChild(item);
   });
 }
 
 function renderEndpoints(endpoints) {
   const wrap = document.getElementById("endpointsContainer");
+  wrap.textContent = "";
   if (!endpoints.length) {
-    wrap.innerHTML = `<div class="card"><div class="hint">No audio endpoints detected yet. On Windows, WASAPI wired and Bluetooth endpoints appear automatically. Click "Scan Bluetooth &amp; Audio Devices" above to refresh.</div></div>`;
+    const card = el("div", "card");
+    card.appendChild(el("div", "hint", 'No audio endpoints detected yet. On Windows, WASAPI wired and Bluetooth endpoints appear automatically. Click "Scan Bluetooth & Audio Devices" above to refresh.'));
+    wrap.appendChild(card);
     return;
   }
-  wrap.innerHTML = "";
   endpoints.forEach(ep => {
-    const row = document.createElement("div");
-    row.className = "endpoint-row" + (ep.is_bluetooth ? " is-bt" : "");
+    const row = el("div", "endpoint-row" + (ep.is_bluetooth ? " is-bt" : ""));
     const typeLabel = ep.is_bluetooth
       ? (ep.is_hands_free ? "Bluetooth Hands-Free (Low-Bandwidth Voice)" : "Bluetooth Stereo (A2DP)")
       : "Wired / System";
     const stateCls = ep.state === "active" ? "badge-ok" : (ep.state === "disconnected" ? "badge-warn" : "");
-    row.innerHTML = `
-      <div class="endpoint-top">
-        <div class="btn-row">
-          <strong>${esc(ep.name || ep.id)}</strong>
-          ${ep.is_primary ? `<span class="badge badge-glow">Primary</span>` : ""}
-          <span class="badge ${stateCls}">${esc(ep.state)}</span>
-          <span class="badge">${esc(typeLabel)}</span>
-          <span class="mono">${ep.sample_rate} Hz &middot; ${esc(ep.format)} &middot; ${ep.channels}ch</span>
-        </div>
-        <div class="btn-row">
-          <button class="btn btn-ghost btn-sm" data-act="primary">Set Primary</button>
-          <label><input type="checkbox" ${ep.enabled ? "checked" : ""} data-act="toggle" /> Enabled</label>
-        </div>
-      </div>
-      <div class="mono">
-        Total Pipeline Delay: ${ep.total_delay_ms.toFixed(1)} ms
-        (WASAPI ${ep.endpoint_latency_ms.toFixed(1)} + BT ${ep.bluetooth_latency_ms.toFixed(1)} + Offset ${ep.user_offset_ms.toFixed(1)})
-        | Applied Sync Delay: ${ep.applied_delay_ms.toFixed(1)} ms
-        | Drift: ${ep.drift_ppm.toFixed(1)} ppm | ASRC: ${ep.resampling_ratio.toFixed(6)}
-      </div>
-      <div class="endpoint-controls">
-        <label>Timing Offset (ms) <input type="number" step="5" value="${ep.user_offset_ms}" data-act="offset" /></label>
-        <label>Bluetooth Buffer (ms) <input type="number" step="10" min="0" max="600" value="${ep.bluetooth_latency_ms}" data-act="bt" /></label>
-        <label>Volume <input type="range" min="0" max="1.5" step="0.05" value="1.0" data-act="vol" /></label>
-        <label>Channel Mode
-          <select data-act="chan">
-            <option value="0">Stereo (L+R)</option>
-            <option value="1">Mono Sum</option>
-            <option value="2">Left Only</option>
-            <option value="3">Right Only</option>
-          </select>
-        </label>
-        <label>Clarity DSP
-          <select data-act="clarity">
-            <option value="0">Off (Natural Bypass)</option>
-            <option value="1">Clarity Light</option>
-            <option value="2">Clarity Medium</option>
-            <option value="3">Clarity Crisp</option>
-          </select>
-        </label>
-      </div>
-    `;
-    row.querySelector('[data-act="primary"]').addEventListener("click", () =>
+
+    const top = el("div", "endpoint-top");
+    const infoRow = el("div", "btn-row");
+    infoRow.appendChild(el("strong", "", ep.name || ep.id));
+    if (ep.is_primary) infoRow.appendChild(el("span", "badge badge-glow", "Primary"));
+    infoRow.appendChild(el("span", `badge ${stateCls}`, ep.state));
+    infoRow.appendChild(el("span", "badge", typeLabel));
+    infoRow.appendChild(el("span", "mono", `${ep.sample_rate} Hz · ${ep.format} · ${ep.channels}ch`));
+
+    const actRow = el("div", "btn-row");
+    const priBtn = el("button", "btn btn-ghost btn-sm", "Set Primary");
+    priBtn.addEventListener("click", () =>
       api("POST", "/api/routing/mode", { primary_device_id: ep.id }).then(() => {
         showToast(`Primary endpoint set to "${ep.name || ep.id}"`);
         lastEndpointSignature = "";
         refreshState();
       }).catch(err => showToast(err.message, true)));
-    row.querySelector('[data-act="toggle"]').addEventListener("change", e =>
+
+    const enLbl = el("label");
+    const enChk = el("input");
+    enChk.type = "checkbox";
+    enChk.checked = !!ep.enabled;
+    enChk.addEventListener("change", e =>
       api("POST", "/api/routing/endpoint", { id: ep.id, enabled: e.target.checked }).then(() => {
         lastEndpointSignature = "";
         refreshState();
       }).catch(err => showToast(err.message, true)));
-    row.querySelector('[data-act="offset"]').addEventListener("change", e =>
-      api("POST", "/api/routing/endpoint", { id: ep.id, user_offset_ms: Number(e.target.value) }).catch(err => showToast(err.message, true)));
-    row.querySelector('[data-act="bt"]').addEventListener("change", e =>
-      api("POST", "/api/routing/endpoint", { id: ep.id, bluetooth_latency_ms: Number(e.target.value) }).catch(err => showToast(err.message, true)));
-    row.querySelector('[data-act="vol"]').addEventListener("change", e =>
-      api("POST", "/api/routing/endpoint", { id: ep.id, volume: Number(e.target.value) }).catch(err => showToast(err.message, true)));
-    row.querySelector('[data-act="chan"]').addEventListener("change", e =>
-      api("POST", "/api/routing/endpoint", { id: ep.id, channel_mode: Number(e.target.value) }).catch(err => showToast(err.message, true)));
-    row.querySelector('[data-act="clarity"]').addEventListener("change", e =>
-      api("POST", "/api/routing/endpoint", { id: ep.id, clarity: Number(e.target.value), bypass: Number(e.target.value) === 0 }).catch(err => showToast(err.message, true)));
+    enLbl.appendChild(enChk);
+    enLbl.appendChild(document.createTextNode(" Enabled"));
+    actRow.appendChild(priBtn);
+    actRow.appendChild(enLbl);
+
+    top.appendChild(infoRow);
+    top.appendChild(actRow);
+
+    const stats = el("div", "mono",
+      `Total Pipeline Delay: ${ep.total_delay_ms.toFixed(1)} ms ` +
+      `(WASAPI ${ep.endpoint_latency_ms.toFixed(1)} + BT ${ep.bluetooth_latency_ms.toFixed(1)} + Offset ${ep.user_offset_ms.toFixed(1)}) ` +
+      `| Applied Sync Delay: ${ep.applied_delay_ms.toFixed(1)} ms ` +
+      `| Drift: ${ep.drift_ppm.toFixed(1)} ppm | ASRC: ${ep.resampling_ratio.toFixed(6)}`);
+
+    const ctrls = el("div", "endpoint-controls");
+    const mkInput = (label, attrs, evt, fn) => {
+      const l = el("label", "", label + " ");
+      const inp = el("input");
+      Object.entries(attrs).forEach(([k, v]) => { inp[k] = v; });
+      inp.addEventListener(evt, fn);
+      l.appendChild(inp);
+      return l;
+    };
+    const mkSelect = (label, options, fn) => {
+      const l = el("label", "", label + " ");
+      const sel = el("select");
+      options.forEach(([val, txt]) => {
+        const o = el("option", "", txt);
+        o.value = val;
+        sel.appendChild(o);
+      });
+      sel.addEventListener("change", fn);
+      l.appendChild(sel);
+      return l;
+    };
+
+    ctrls.appendChild(mkInput("Timing Offset (ms)", { type: "number", step: "5", value: ep.user_offset_ms }, "change", e =>
+      api("POST", "/api/routing/endpoint", { id: ep.id, user_offset_ms: Number(e.target.value) }).catch(err => showToast(err.message, true))));
+    ctrls.appendChild(mkInput("Bluetooth Buffer (ms)", { type: "number", step: "10", min: "0", max: "600", value: ep.bluetooth_latency_ms }, "change", e =>
+      api("POST", "/api/routing/endpoint", { id: ep.id, bluetooth_latency_ms: Number(e.target.value) }).catch(err => showToast(err.message, true))));
+    ctrls.appendChild(mkInput("Volume", { type: "range", min: "0", max: "1.5", step: "0.05", value: "1.0" }, "change", e =>
+      api("POST", "/api/routing/endpoint", { id: ep.id, volume: Number(e.target.value) }).catch(err => showToast(err.message, true))));
+    ctrls.appendChild(mkSelect("Channel Mode", [["0", "Stereo (L+R)"], ["1", "Mono Sum"], ["2", "Left Only"], ["3", "Right Only"]], e =>
+      api("POST", "/api/routing/endpoint", { id: ep.id, channel_mode: Number(e.target.value) }).catch(err => showToast(err.message, true))));
+    ctrls.appendChild(mkSelect("Clarity DSP", [["0", "Off (Natural Bypass)"], ["1", "Clarity Light"], ["2", "Clarity Medium"], ["3", "Clarity Crisp"]], e =>
+      api("POST", "/api/routing/endpoint", { id: ep.id, clarity: Number(e.target.value), bypass: Number(e.target.value) === 0 }).catch(err => showToast(err.message, true))));
+
+    row.appendChild(top);
+    row.appendChild(stats);
+    row.appendChild(ctrls);
     wrap.appendChild(row);
   });
 }
 
 function renderDiagnosticsTable(endpoints) {
   const wrap = document.getElementById("diagTableWrap");
-  let html = `<table class="diag-table"><thead><tr>
-    <th>Endpoint</th><th>Type</th><th>State</th><th>Format</th><th>Drift (ppm)</th>
-    <th>Buffer (ms)</th><th>ASRC Ratio</th><th>Underruns</th><th>Recoveries</th><th>Error</th>
-  </tr></thead><tbody>`;
+  wrap.textContent = "";
+  const tbl = el("table", "diag-table");
+  const thead = el("thead");
+  const htr = el("tr");
+  ["Endpoint", "Type", "State", "Format", "Drift (ppm)", "Buffer (ms)", "ASRC Ratio", "Underruns", "Recoveries", "Error"]
+    .forEach(h => htr.appendChild(el("th", "", h)));
+  thead.appendChild(htr);
+  tbl.appendChild(thead);
+
+  const tbody = el("tbody");
   endpoints.forEach(ep => {
     const kind = ep.is_bluetooth ? (ep.is_hands_free ? "BT Hands-Free" : "Bluetooth") : "Wired";
-    html += `<tr>
-      <td>${esc(ep.name || ep.id)}</td><td>${esc(kind)}</td><td>${esc(ep.state)}</td><td>${ep.sample_rate} Hz ${esc(ep.format)}</td>
-      <td>${ep.drift_ppm.toFixed(1)}</td><td>${ep.buffer_depth_ms.toFixed(2)}</td>
-      <td>${ep.resampling_ratio.toFixed(6)}</td><td>${ep.underruns}</td>
-      <td>${ep.recovery_events}</td><td>${esc(ep.last_error || "—")}</td>
-    </tr>`;
+    const tr = el("tr");
+    [
+      ep.name || ep.id,
+      kind,
+      ep.state,
+      `${ep.sample_rate} Hz ${ep.format}`,
+      ep.drift_ppm.toFixed(1),
+      ep.buffer_depth_ms.toFixed(2),
+      ep.resampling_ratio.toFixed(6),
+      String(ep.underruns),
+      String(ep.recovery_events),
+      ep.last_error || "—"
+    ].forEach(cell => tr.appendChild(el("td", "", cell)));
+    tbody.appendChild(tr);
   });
-  html += `</tbody></table>`;
-  wrap.innerHTML = html;
+  tbl.appendChild(tbody);
+  wrap.appendChild(tbl);
 }
 
 async function scanDevices(announce = false) {
@@ -355,9 +456,10 @@ async function refreshState() {
 
     const playIcon = document.getElementById("npPlayIcon");
     if (playIcon) {
-      playIcon.innerHTML = s.transport_playing
-        ? `<path d="M6 5h4v14H6zm8 0h4v14h-4z"/>`
-        : `<path d="M8 5v14l11-7z"/>`;
+      playIcon.textContent = "";
+      const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      p.setAttribute("d", s.transport_playing ? "M6 5h4v14H6zm8 0h4v14h-4z" : "M8 5v14l11-7z");
+      playIcon.appendChild(p);
     }
 
     document.getElementById("npTimeLabel").textContent = `${fmtMs(s.transport_pos_ms)} / ${fmtMs(s.transport_duration_ms)}`;
@@ -385,6 +487,9 @@ async function refreshState() {
     document.getElementById("npMicNote").textContent = s.mic_note || "--";
     document.getElementById("npMicHz").textContent = `${s.mic_pitch_hz.toFixed(1)} Hz`;
     document.getElementById("npMicStateBadge").textContent = s.mic_enabled ? "Mic Live" : "Mic Off";
+
+    updateCalibrationSelectors(s.endpoints, scannedDevices);
+    renderCalibrationStatus(s.calibration);
 
     // Right rail diagnostics summary
     document.getElementById("railDiagSr").textContent = `${s.sample_rate} Hz`;
@@ -423,63 +528,65 @@ async function refreshLibrary() {
     const data = await api("GET", `/api/library?q=${encodeURIComponent(q)}`);
     const lib = document.getElementById("libraryList");
     const quick = document.getElementById("quickLibraryList");
-    lib.innerHTML = "";
-    quick.innerHTML = "";
+    lib.textContent = "";
+    quick.textContent = "";
 
     if (!data.tracks.length) {
-      lib.innerHTML = `<div class="hint">No local tracks imported yet.</div>`;
-      quick.innerHTML = `<div class="hint">Import a WAV/MP3/FLAC in Music Library to play directly or create a karaoke stem.</div>`;
+      lib.appendChild(el("div", "hint", "No local tracks imported yet."));
+      quick.appendChild(el("div", "hint", "Import a WAV/MP3/FLAC in Music Library to play directly or create a karaoke stem."));
     } else {
       data.tracks.slice(0, 4).forEach(t => {
-        const qrow = document.createElement("div");
-        qrow.className = "lib-row";
-        qrow.innerHTML = `
-          <div class="lib-top">
-            <div style="min-width:0;">
-              <strong>${esc(t.title)}</strong>
-              <div class="mono">${esc(t.artist || "Unknown")} &middot; Lyrics: ${esc(t.lyrics_status)}</div>
-            </div>
-            <div class="btn-row">
-              <button class="btn btn-primary btn-sm" data-qplay="${esc(t.id)}">Play</button>
-              <button class="btn btn-ghost btn-sm" data-qadd="${esc(t.id)}">+Queue</button>
-            </div>
-          </div>
-        `;
-        qrow.querySelector("[data-qplay]").addEventListener("click", () =>
+        const qrow = el("div", "lib-row");
+        const top = el("div", "lib-top");
+        const info = el("div");
+        info.style.minWidth = "0";
+        info.appendChild(el("strong", "", t.title));
+        info.appendChild(el("div", "mono", `${t.artist || "Unknown"} · Lyrics: ${t.lyrics_status}`));
+
+        const btns = el("div", "btn-row");
+        const pBtn = el("button", "btn btn-primary btn-sm", "Play");
+        pBtn.addEventListener("click", () =>
           api("POST", "/api/transport/load", { track_id: t.id })
             .then(() => showToast(`Loaded "${t.title}" onto Studio Transport.`))
             .catch(e => showToast(e.message, true)));
-        qrow.querySelector("[data-qadd]").addEventListener("click", () =>
+        const aBtn = el("button", "btn btn-ghost btn-sm", "+Queue");
+        aBtn.addEventListener("click", () =>
           api("POST", "/api/queue", { action: "add", track_id: t.id }).then(refreshLibrary));
+        btns.appendChild(pBtn);
+        btns.appendChild(aBtn);
+
+        top.appendChild(info);
+        top.appendChild(btns);
+        qrow.appendChild(top);
         quick.appendChild(qrow);
       });
     }
 
     data.tracks.forEach(t => {
-      const row = document.createElement("div");
-      row.className = "lib-row";
-      row.innerHTML = `
-        <div class="lib-top">
-          <div>
-            <strong>${esc(t.title)}</strong> <span class="hint">${esc(t.artist || "")}</span>
-            <div class="mono">Karaoke: ${esc(t.karaoke_status)}${t.karaoke_method ? " (" + esc(t.karaoke_method) + ")" : ""} &middot; Lyrics: ${esc(t.lyrics_status)}</div>
-            ${t.karaoke_error ? `<div class="mono" style="color:var(--err)">${esc(t.karaoke_error)}</div>` : ""}
-          </div>
-          <div class="btn-row">
-            <button class="btn btn-primary btn-sm" data-act="play">Play</button>
-            <button class="btn btn-ghost btn-sm" data-act="inst">Create Instrumental</button>
-            <button class="btn btn-ghost btn-sm" data-act="queue">+ Queue</button>
-            <button class="btn btn-ghost btn-sm" data-act="del">Delete</button>
-          </div>
-        </div>
-      `;
-      row.querySelector('[data-act="play"]').addEventListener("click", async () => {
+      const row = el("div", "lib-row");
+      const top = el("div", "lib-top");
+      const info = el("div");
+      info.appendChild(el("strong", "", t.title));
+      info.appendChild(document.createTextNode(" "));
+      info.appendChild(el("span", "hint", t.artist || ""));
+      info.appendChild(el("div", "mono",
+        `Karaoke: ${t.karaoke_status}${t.karaoke_method ? " (" + t.karaoke_method + ")" : ""} · Lyrics: ${t.lyrics_status}`));
+      if (t.karaoke_error) {
+        const errDiv = el("div", "mono", t.karaoke_error);
+        errDiv.style.color = "var(--err)";
+        info.appendChild(errDiv);
+      }
+
+      const btns = el("div", "btn-row");
+      const playB = el("button", "btn btn-primary btn-sm", "Play");
+      playB.addEventListener("click", async () => {
         try {
           await api("POST", "/api/transport/load", { track_id: t.id });
           showToast(`Loaded "${t.title}" onto Studio Transport.`);
         } catch (e) { showToast(e.message, true); }
       });
-      row.querySelector('[data-act="inst"]').addEventListener("click", async () => {
+      const instB = el("button", "btn btn-ghost btn-sm", "Create Instrumental");
+      instB.addEventListener("click", async () => {
         try {
           showToast(`Running Centre-Vocal Reduction on "${t.title}"...`);
           const res = await api("POST", "/api/karaoke/process", { track_id: t.id });
@@ -487,35 +594,61 @@ async function refreshLibrary() {
           refreshLibrary();
         } catch (e) { showToast(e.message, true); refreshLibrary(); }
       });
-      row.querySelector('[data-act="queue"]').addEventListener("click", async () => {
+      const qB = el("button", "btn btn-ghost btn-sm", "+ Queue");
+      qB.addEventListener("click", async () => {
         await api("POST", "/api/queue", { action: "add", track_id: t.id });
         refreshLibrary();
       });
-      row.querySelector('[data-act="del"]').addEventListener("click", async () => {
+      const delB = el("button", "btn btn-ghost btn-sm", "Delete");
+      delB.addEventListener("click", async () => {
         await api("DELETE", `/api/library/${encodeURIComponent(t.id)}`);
         refreshLibrary();
       });
+      btns.appendChild(playB);
+      btns.appendChild(instB);
+      btns.appendChild(qB);
+      btns.appendChild(delB);
+
+      top.appendChild(info);
+      top.appendChild(btns);
+      row.appendChild(top);
       lib.appendChild(row);
     });
 
     const qWrap = document.getElementById("queueList");
-    qWrap.innerHTML = data.queue.length ? "" : `<div class="hint">Party queue is empty.</div>`;
-    data.queue.forEach((t, idx) => {
-      const div = document.createElement("div");
-      div.className = "lib-row";
-      div.innerHTML = `<div class="lib-top"><span>${idx + 1}. <strong>${esc(t.title)}</strong> (${esc(t.artist || "Unknown")})</span></div>`;
-      qWrap.appendChild(div);
-    });
+    qWrap.textContent = "";
+    if (!data.queue.length) {
+      qWrap.appendChild(el("div", "hint", "Party queue is empty."));
+    } else {
+      data.queue.forEach((t, idx) => {
+        const div = el("div", "lib-row");
+        const top = el("div", "lib-top");
+        const sp = el("span");
+        sp.appendChild(document.createTextNode(`${idx + 1}. `));
+        sp.appendChild(el("strong", "", t.title));
+        sp.appendChild(document.createTextNode(` (${t.artist || "Unknown"})`));
+        top.appendChild(sp);
+        div.appendChild(top);
+        qWrap.appendChild(div);
+      });
+    }
 
     const cWrap = document.getElementById("catalogList");
-    cWrap.innerHTML = "";
+    cWrap.textContent = "";
     data.catalog.slice(0, 12).forEach(t => {
-      const div = document.createElement("div");
-      div.className = "lib-row";
-      div.innerHTML = `<div class="lib-top">
-        <div><strong>${esc(t.title)}</strong> <span class="mono">${esc(t.artist)} &middot; ${esc(t.genre)}</span></div>
-        <a class="btn btn-ghost btn-sm" href="${esc(t.external_url)}" target="_blank" rel="noopener">Open Source</a>
-      </div>`;
+      const div = el("div", "lib-row");
+      const top = el("div", "lib-top");
+      const info = el("div");
+      info.appendChild(el("strong", "", t.title));
+      info.appendChild(document.createTextNode(" "));
+      info.appendChild(el("span", "mono", `${t.artist} · ${t.genre}`));
+      const a = el("a", "btn btn-ghost btn-sm", "Open Source");
+      a.href = safeExternalHttpUrl(t.external_url);
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      top.appendChild(info);
+      top.appendChild(a);
+      div.appendChild(top);
       cWrap.appendChild(div);
     });
   } catch (e) {}
@@ -585,8 +718,27 @@ document.getElementById("modeTransportBtn").addEventListener("click", () =>
   api("POST", "/api/routing/mode", { mode: "studio_transport" }).then(() => showToast("Switched to Studio Transport")));
 document.getElementById("syncToneBtn").addEventListener("click", () =>
   api("POST", "/api/routing/test-tone").then(() => showToast("Playing stereo sync test chime...")));
-document.getElementById("calibrateBtn").addEventListener("click", () =>
-  api("POST", "/api/routing/calibrate").then(r => showToast(r.note)));
+document.getElementById("calibrateBtn").addEventListener("click", () => {
+  const targetId = document.getElementById("calTargetSelect").value;
+  const micId = document.getElementById("calMicSelect").value;
+  api("POST", "/api/routing/calibrate", {
+    action: "start",
+    target_endpoint_id: targetId,
+    mic_device_id: micId
+  }).then(r => showToast(r.note || "Acoustic calibration started.")).catch(e => showToast(e.message, true));
+});
+document.getElementById("calCancelBtn").addEventListener("click", () =>
+  api("POST", "/api/routing/calibrate", { action: "cancel" }).then(r => showToast(r.note)));
+document.getElementById("calApplyBtn").addEventListener("click", () => {
+  const targetId = document.getElementById("calTargetSelect").value;
+  api("POST", "/api/routing/calibrate", {
+    action: "apply",
+    endpoint_id: targetId
+  }).then(r => {
+    showToast(`Applied measured offset: ${Number(r.applied_offset_ms).toFixed(1)} ms`);
+    refreshState();
+  }).catch(e => showToast(e.message, true));
+});
 
 // Desktop Lyrics controls
 document.getElementById("dlFontSlider").addEventListener("input", e =>
@@ -614,16 +766,15 @@ async function refreshLyrics() {
     const miniPrev = document.getElementById("desktopMiniPreviewText");
 
     if (!l.lines || !l.lines.length) {
-      stage.innerHTML = `<div class="lyric-muted">Play media or search LRCLIB in Desktop Lyrics to view timed lines.</div>`;
+      stage.textContent = "";
+      stage.appendChild(el("div", "lyric-muted", "Play media or search LRCLIB in Desktop Lyrics to view timed lines."));
       if (miniPrev) miniPrev.textContent = "No active synced lines yet";
       return;
     }
 
-    stage.innerHTML = "";
+    stage.textContent = "";
     l.lines.forEach((line, idx) => {
-      const div = document.createElement("div");
-      div.className = "lyric-line" + (idx === l.active_index ? " active" : "");
-      div.textContent = line.text || "♪";
+      const div = el("div", "lyric-line" + (idx === l.active_index ? " active" : ""), line.text || "♪");
       stage.appendChild(div);
       if (idx === l.active_index) {
         div.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -650,10 +801,17 @@ document.getElementById("lrcLookupBtn").addEventListener("click", async () => {
   try {
     const res = await api("POST", "/api/lyrics/lookup", { title, artist });
     lastLookupLrc = res;
-    box.innerHTML = res.lines.map(l => `<div class="lyric-line"><span class="mono">[${fmtMs(l.t_ms)}]</span> ${esc(l.text)}</div>`).join("");
+    box.textContent = "";
+    res.lines.forEach(l => {
+      const row = el("div", "lyric-line");
+      row.appendChild(el("span", "mono", `[${fmtMs(l.t_ms)}]`));
+      row.appendChild(document.createTextNode(" " + (l.text || "")));
+      box.appendChild(row);
+    });
   } catch (e) {
     lastLookupLrc = null;
-    box.innerHTML = `<div class="lyric-muted">${esc(e.message)}</div>`;
+    box.textContent = "";
+    box.appendChild(el("div", "lyric-muted", e.message));
   }
 });
 
@@ -730,7 +888,7 @@ async function askCopilot(question, compactTarget = false) {
   const box = document.getElementById("copilotAnswerBox");
   const railBox = document.getElementById("railCopilotReply");
   const actRow = document.getElementById("copilotActionsRow");
-  actRow.innerHTML = "";
+  actRow.textContent = "";
   try {
     const res = await api("POST", "/api/copilot/ask", { question });
     const fullText = `[Model: ${res.model_used}]\n\n${res.answer}\n\n--- Live Diagnostics ---\n${res.diagnostic_summary}`;
@@ -767,14 +925,37 @@ document.getElementById("railCopilotSendBtn").addEventListener("click", () =>
 
 document.getElementById("copilotEnableChk").addEventListener("change", e =>
   api("POST", "/api/settings", { copilot_enabled: e.target.checked }).then(() => showToast("Copilot preference updated.")));
+document.getElementById("copilotSaveCfgBtn").addEventListener("click", () => {
+  const bk = document.getElementById("copilotBackendSelect").value;
+  const ep = document.getElementById("copilotEndpointInput").value.trim();
+  const mdl = document.getElementById("copilotModelInput").value.trim();
+  api("POST", "/api/settings", {
+    copilot_backend: bk,
+    copilot_endpoint: ep,
+    copilot_model: mdl
+  }).then(() => {
+    showToast("Saved local AI backend settings.");
+    refreshCopilotStatus();
+  }).catch(e => showToast(e.message, true));
+});
 document.getElementById("uiThemeSelect").addEventListener("change", e =>
   api("POST", "/api/settings", { ui_theme: e.target.value }).then(refreshState));
 
-api("GET", "/api/copilot/status").then(d => {
-  document.getElementById("copilotProbeInfo").textContent =
-    `Ollama: ${d.ollama_reachable ? "Connected (" + d.installed_models.join(", ") + ")" : "Not running"} | ` +
-    `Recommended Lightweight: ${d.recommended_lightweight} | Windows Speech: ${d.speech_available ? "Available" : "Windows-only"}`;
-}).catch(() => {});
+function refreshCopilotStatus() {
+  api("GET", "/api/copilot/status").then(d => {
+    const bkSel = document.getElementById("copilotBackendSelect");
+    const epInp = document.getElementById("copilotEndpointInput");
+    const mdlInp = document.getElementById("copilotModelInput");
+    if (bkSel && d.backend) bkSel.value = d.backend;
+    if (epInp && !epInp.matches(":focus") && d.endpoint !== undefined) epInp.value = d.endpoint;
+    if (mdlInp && !mdlInp.matches(":focus") && d.model !== undefined) mdlInp.value = d.model;
+    document.getElementById("copilotProbeInfo").textContent =
+      `Ollama (${d.ollama_endpoint || "127.0.0.1:11434"}): ${d.ollama_reachable ? "Connected (" + (d.installed_models || []).join(", ") + ")" : "Not running"} | ` +
+      `llama.cpp (${d.llama_cpp_endpoint || "127.0.0.1:8080"}): ${d.llama_cpp_reachable ? "Connected" : "Not running"} | ` +
+      `Windows Speech: ${d.speech_available ? "Available" : "Windows-only"}`;
+  }).catch(() => {});
+}
+refreshCopilotStatus();
 
 refreshState();
 scanDevices(false);

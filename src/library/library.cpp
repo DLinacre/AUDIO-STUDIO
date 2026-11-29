@@ -153,6 +153,11 @@ bool resolve_safe_child_path(const std::string& base_dir,
   std::string bstr = base.string();
   std::string cstr = candidate.string();
   if (cstr.size() <= bstr.size() || cstr.compare(0, bstr.size(), bstr) != 0) return false;
+  char sep = bstr.back();
+  if (sep != '/' && sep != '\\') {
+    char next = cstr[bstr.size()];
+    if (next != '/' && next != '\\') return false;
+  }
   out_path = cstr;
   return true;
 }
@@ -522,8 +527,14 @@ bool MusicLibrary::delete_track(const std::string& id, bool delete_local_files) 
     auto safe_rm = [&](const std::string& p) {
       if (p.empty()) return;
       fs::path cand = fs::weakly_canonical(fs::path(p), ec);
-      if (!ec && cand.string().rfind(media_root.string(), 0) == 0) {
-        fs::remove(cand, ec);
+      if (ec) return;
+      std::string mstr = media_root.string();
+      std::string cstr = cand.string();
+      if (cstr.size() > mstr.size() && cstr.compare(0, mstr.size(), mstr) == 0) {
+        char sep = mstr.back();
+        if (sep == '/' || sep == '\\' || cstr[mstr.size()] == '/' || cstr[mstr.size()] == '\\') {
+          fs::remove(cand, ec);
+        }
       }
     };
     safe_rm(it->original_path);

@@ -287,6 +287,12 @@ int main(int argc, char** argv) {
   bridge.get_context = [&desktop]() { return desktop.get_context(); };
   bridge.get_active_lyrics = [&desktop]() { return desktop.get_active_lyrics(); };
   bridge.get_active_offset_ms = [&desktop]() { return desktop.get_active_offset_ms(); };
+  bridge.get_effective_pos_ms = [&desktop]() {
+    return desktop.get_display_snapshot(studio::win::DesktopLyricsManager::steady_now_ms()).effective_pos_ms;
+  };
+  bridge.adjust_active_offset_ms = [&desktop](int delta_ms) {
+    return desktop.adjust_active_offset_ms(delta_ms);
+  };
   bridge.set_studio_track = [&desktop](const std::string& id, const std::string& title,
                                        const std::string& artist, const ytl::Lyrics& lyr, int off) {
     desktop.set_studio_track(id, title, artist, lyr, off);
@@ -328,12 +334,34 @@ int main(int argc, char** argv) {
       if (d.is_bluetooth) ++bt_count;
     }
 
+    const char* server_st = (server.port() > 0) ? "PASS" : "FAIL";
+    const char* enum_st = (render_count > 0) ? "PASS" : "FAIL";
+    const char* cap_enum_st = (capture_count > 0) ? "PASS" : "UNAVAILABLE";
+    const char* desktop_st = (lyr.desktop_phase == "attached") ? "PASS"
+                           : (lyr.desktop_phase == "unavailable" ? "UNAVAILABLE" : "FAIL");
+    const char* ollama_st = ai.ollama_reachable ? "PASS" : "UNAVAILABLE";
+    const char* llama_st = ai.llama_cpp_reachable ? "PASS" : "UNAVAILABLE";
+    const char* sapi_st = ai.speech_available ? "PASS" : "UNAVAILABLE";
+
     std::ostringstream rep;
-    rep << "LIN4CRE Audio Studio - Windows Hardware Verification Snapshot\n"
-        << "==============================================================\n"
-        << "Server URL: " << server.base_url() << " (127.0.0.1 authenticated)\n"
-        << "WASAPI Render Devices: " << render_count << " (Bluetooth: " << bt_count << ")\n"
-        << "WASAPI Capture Devices: " << capture_count << "\n"
+    rep << "LIN4CRE Audio Studio - Windows Hardware Probe Snapshot\n"
+        << "=======================================================\n"
+        << "[Automated Probes - NOT a substitute for audible human/acoustic W1-W7 tests]\n"
+        << "  localhost_http_server     : " << server_st << " (" << server.base_url() << ")\n"
+        << "  wasapi_render_enumeration : " << enum_st << " (" << render_count << " render, " << bt_count << " Bluetooth)\n"
+        << "  wasapi_capture_enumeration: " << cap_enum_st << " (" << capture_count << " microphones)\n"
+        << "  desktop_wallpaper_workerw : " << desktop_st << " (" << lyr.desktop_phase << ": " << lyr.desktop_detail << ")\n"
+        << "  local_ollama_probe        : " << ollama_st << " (" << ai.ollama_endpoint << ")\n"
+        << "  local_llama_cpp_probe     : " << llama_st << " (" << ai.llama_cpp_endpoint << ")\n"
+        << "  windows_sapi_probe        : " << sapi_st << "\n"
+        << "[Audio & Interactive Checks W1-W7]\n"
+        << "  W1_multi_speaker_sync     : NOT TESTED (requires physical listening/mic test)\n"
+        << "  W2_mixed_sample_rates     : NOT TESTED\n"
+        << "  W3_bt_sleep_recovery      : NOT TESTED\n"
+        << "  W4_smtc_media_detection   : NOT TESTED\n"
+        << "  W5_desktop_lyrics_visual  : NOT TESTED\n"
+        << "  W6_karaoke_mic_recording  : NOT TESTED\n"
+        << "  W7_local_ai_copilot       : NOT TESTED\n"
         << "Primary Device: " << (diag.primary_device_name.empty() ? "None" : diag.primary_device_name)
         << " (" << diag.primary_format.sample_rate << " Hz, "
         << studio::audio::sample_format_name(diag.primary_format.format) << ", "
@@ -350,14 +378,40 @@ int main(int argc, char** argv) {
           << ", underruns=" << ep.underruns
           << ", lat=" << ep.latency.endpoint_latency_ms << " ms\n";
     }
-    rep << "Desktop Wallpaper Layer: " << lyr.desktop_phase << " (" << lyr.desktop_detail << ")\n"
-        << "Local AI Ollama (127.0.0.1:11434): " << (ai.ollama_reachable ? "reachable" : "not running") << "\n"
-        << "Windows SAPI Speech: " << (ai.speech_available ? "available" : "unavailable") << "\n";
+
+    std::ostringstream jrep;
+    jrep << "{\n"
+         << "  \"tool\": \"AudioStudio --verify-windows\",\n"
+         << "  \"note\": \"Device enumeration and server startup do NOT verify audible audio output or manual W1-W7 acceptance.\",\n"
+         << "  \"chime_triggered\": " << (with_chime ? "true" : "false") << ",\n"
+         << "  \"counts\": {\"render\": " << render_count << ", \"capture\": " << capture_count
+         << ", \"bluetooth\": " << bt_count << ", \"engine_errors\": " << diag.engine_errors << "},\n"
+         << "  \"probes\": {\n"
+         << "    \"localhost_http_server\": \"" << server_st << "\",\n"
+         << "    \"wasapi_render_enumeration\": \"" << enum_st << "\",\n"
+         << "    \"wasapi_capture_enumeration\": \"" << cap_enum_st << "\",\n"
+         << "    \"desktop_wallpaper_workerw\": \"" << desktop_st << "\",\n"
+         << "    \"local_ollama_probe\": \"" << ollama_st << "\",\n"
+         << "    \"local_llama_cpp_probe\": \"" << llama_st << "\",\n"
+         << "    \"windows_sapi_probe\": \"" << sapi_st << "\"\n"
+         << "  },\n"
+         << "  \"manual_checks\": {\n"
+         << "    \"W1_multi_speaker_sync\": \"NOT TESTED\",\n"
+         << "    \"W2_mixed_sample_rates\": \"NOT TESTED\",\n"
+         << "    \"W3_bt_sleep_recovery\": \"NOT TESTED\",\n"
+         << "    \"W4_smtc_media_detection\": \"NOT TESTED\",\n"
+         << "    \"W5_desktop_lyrics_visual\": \"NOT TESTED\",\n"
+         << "    \"W6_karaoke_mic_recording\": \"NOT TESTED\",\n"
+         << "    \"W7_local_ai_copilot\": \"NOT TESTED\"\n"
+         << "  }\n"
+         << "}\n";
 
     std::cout << rep.str() << std::endl;
     if (!report_path.empty()) {
       std::ofstream rf(report_path, std::ios::binary | std::ios::trunc);
       if (rf) rf << rep.str();
+      std::ofstream jf(report_path + ".json", std::ios::binary | std::ios::trunc);
+      if (jf) jf << jrep.str();
     }
 
     int exit_code = (render_count > 0 && server.port() > 0) ? 0 : 1;

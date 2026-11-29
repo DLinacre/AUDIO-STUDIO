@@ -21,6 +21,8 @@ struct DesktopLyricsBridge {
   std::function<studio::copilot::LyricsContextInfo()> get_context;
   std::function<ytl::Lyrics()> get_active_lyrics;
   std::function<int()> get_active_offset_ms;
+  std::function<int64_t()> get_effective_pos_ms;
+  std::function<int(int)> adjust_active_offset_ms;
   std::function<void(const std::string&, const std::string&, const std::string&, const ytl::Lyrics&, int)> set_studio_track;
   std::function<void(const studio::library::StudioSettings&)> apply_settings;
   std::function<void()> retry_desktop_attach;
@@ -80,6 +82,8 @@ class StudioServer {
   std::atomic<bool> running_{false};
   intptr_t listen_fd_ = -1;
   std::thread accept_thread_;
+  std::atomic<int> active_clients_{0};
+  static constexpr int kMaxConcurrentClients = 64;
 
   std::mutex process_mu_;
   std::atomic<int> active_jobs_{0};
