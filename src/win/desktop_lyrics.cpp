@@ -459,8 +459,7 @@ void DesktopLyricsManager::terminate_smtc_child() {
     TerminateProcess(static_cast<HANDLE>(smtc_process_handle_), 0);
   }
   if (smtc_pipe_handle_) {
-    CloseHandle(static_cast<HANDLE>(smtc_pipe_handle_));
-    smtc_pipe_handle_ = nullptr;
+    CancelIoEx(static_cast<HANDLE>(smtc_pipe_handle_), nullptr);
   }
 }
 
