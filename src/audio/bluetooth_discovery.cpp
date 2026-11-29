@@ -483,8 +483,7 @@ void BluetoothDiscoveryManager::terminate_watcher_child() {
     TerminateProcess(static_cast<HANDLE>(process_handle_), 0);
   }
   if (pipe_handle_) {
-    CloseHandle(static_cast<HANDLE>(pipe_handle_));
-    pipe_handle_ = nullptr;
+    CancelIoEx(static_cast<HANDLE>(pipe_handle_), nullptr);
   }
 #endif
 }

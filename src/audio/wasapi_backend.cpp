@@ -1031,6 +1031,7 @@ struct WasapiBackend::Impl {
       enumerator->UnregisterEndpointNotificationCallback(notifier);
     }
     if (notifier) notifier->Release();
+    enumerator.reset();
     if (SUCCEEDED(co_hr)) CoUninitialize();
   }
 
@@ -1210,11 +1211,11 @@ bool WasapiBackend::start() {
 
 void WasapiBackend::stop() {
   if (!impl_->running.exchange(false)) return;
-  impl_->bt_discovery.stop();
+  if (impl_->supervisor_thread.joinable()) impl_->supervisor_thread.join();
   impl_->stop_all_render_workers();
   if (impl_->capture_thread.joinable()) impl_->capture_thread.join();
   if (impl_->mic_thread.joinable()) impl_->mic_thread.join();
-  if (impl_->supervisor_thread.joinable()) impl_->supervisor_thread.join();
+  impl_->bt_discovery.stop();
 }
 
 void WasapiBackend::notify_power_resume() {
