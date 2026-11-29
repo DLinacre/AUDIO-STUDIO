@@ -3,6 +3,7 @@
 #include "../src/karaoke/vocal_processor.h"
 #include "../src/library/library.h"
 #include "../src/server/studio_server.h"
+#include "../src/win/desktop_lyrics.h"
 #include "../third_party/dr_libs/dr_wav.h"
 
 #include <cmath>
@@ -320,6 +321,105 @@ void test_server_security_and_api(const std::string& tmp_dir) {
   srv.stop();
 }
 
+void test_desktop_lyrics_smtc_timing(const std::string& tmp_dir) {
+  std::cout << "-- Testing Priority 2: SMTC Lyric Timing, Untimed Safety & Track Changes --\n";
+  studio::audio::AudioEngine engine;
+  studio::library::MusicLibrary lib(tmp_dir + "/smtc_lib");
+  auto st = lib.get_settings();
+  st.global_sync_offset_ms = 200;  // +200 ms global offset
+  lib.update_settings(st);
+
+  studio::win::DesktopLyricsManager mgr(engine, lib, "");
+  mgr.apply_settings(st);
+  mgr.start();
+
+  // 1. External SMTC Playing with valid LastUpdatedTime (`upd > 0`)
+  ytl::TrackInfo tr1;
+  bool need_fetch = mgr.process_smtc_json(
+      R"({"ok":1,"status":"playing","title":"Midnight City","artist":"M83","dur":243.0,"pos":10.0,"upd":1700000000000,"stale":0})",
+      1000, &tr1);
+  CHECK(need_fetch);
+  CHECK(tr1.title == "Midnight City");
+
+  ytl::Lyrics synced_lyr;
+  synced_lyr.synced = true;
+  synced_lyr.source = "lrclib";
+  synced_lyr.lines = {
+      {5000, "Line 0 at 5s"},
+      {10500, "Line 1 at 10.5s"},
+      {12500, "Line 2 at 12.5s"},
+  };
+  mgr.set_external_lyrics_result(ytl::track_key(tr1), "ready", synced_lyr);
+
+  // At t=1000: pos=10000 + global 200 = 10200 -> Line 0
+  auto s0 = mgr.get_display_snapshot(1000);
+  CHECK(s0.active && !s0.from_studio_transport && s0.playing);
+  CHECK(s0.effective_pos_ms == 10200);
+  CHECK(s0.active_index == 0);
+
+  // At t=1400 (+400 ms elapsed): pos=10600 -> Line 1
+  auto s1 = mgr.get_display_snapshot(1400);
+  CHECK(s1.effective_pos_ms == 10600);
+  CHECK(s1.active_index == 1);
+
+  // Per-track offset +1900 ms -> 10600 + 1900 = 12500 -> Line 2
+  int new_off = mgr.adjust_active_offset_ms(1900);
+  CHECK(new_off == 1900);
+  auto s2 = mgr.get_display_snapshot(1400);
+  CHECK(s2.effective_pos_ms == 12500);
+  CHECK(s2.active_index == 2);
+
+  // 2. Paused & Buffering ("changing"): position must NOT advance over time
+  mgr.process_smtc_json(
+      R"({"ok":1,"status":"paused","title":"Midnight City","artist":"M83","dur":243.0,"pos":15.0,"upd":1700000005000,"stale":0})",
+      2000, nullptr);
+  auto sp = mgr.get_display_snapshot(9000);  // 7s later while paused!
+  CHECK(!sp.playing);
+  CHECK(sp.effective_pos_ms == 15000 + 200 + 1900);
+
+  // 3. Stale or missing timeline (`stale: 1` or `upd: 0`): do NOT invent playback extrapolation
+  mgr.process_smtc_json(
+      R"({"ok":1,"status":"playing","title":"Midnight City","artist":"M83","dur":243.0,"pos":20.0,"upd":0,"stale":0})",
+      3000, nullptr);
+  auto sno_upd = mgr.get_display_snapshot(8000);
+  CHECK(!sno_upd.playing);
+  CHECK(sno_upd.effective_pos_ms == 20000 + 200 + 1900);
+
+  // 4. Track change MUST immediately clear old track's lyrics
+  ytl::TrackInfo tr2;
+  bool changed = mgr.process_smtc_json(
+      R"({"ok":1,"status":"playing","title":"Starlight","artist":"Muse","dur":240.0,"pos":1.0,"upd":1700000010000,"stale":0})",
+      4000, &tr2);
+  CHECK(changed);
+  auto sc = mgr.get_display_snapshot(4000);
+  CHECK(sc.lyrics.lines.empty());
+  CHECK(sc.context.lyrics_state == "searching");
+  CHECK(sc.active_index == -1);
+
+  // 5. Untimed lyrics MUST keep active_index == -1 even as position advances
+  ytl::Lyrics plain_lyr;
+  plain_lyr.synced = false;
+  plain_lyr.lines = {{0, "Far away"}, {0, "This ship has taken me"}};
+  mgr.set_external_lyrics_result(ytl::track_key(tr2), "ready", plain_lyr);
+  auto su = mgr.get_display_snapshot(12000);
+  CHECK(su.active && !su.synced && su.active_index == -1);
+
+  // 6. Stopped / Missing session ("none") clears lyrics cleanly
+  mgr.process_smtc_json(R"({"ok":1,"status":"none","title":"","artist":"","pos":0,"dur":0})", 13000, nullptr);
+  auto sn = mgr.get_display_snapshot(13000);
+  CHECK(!sn.active);
+  CHECK(sn.lyrics.lines.empty());
+  CHECK(sn.context.lyrics_state == "idle");
+
+  // 7. Studio Track override uses Studio Transport position + offset
+  mgr.set_studio_track("t1", "Studio Song", "Artist", synced_lyr, -300);
+  auto ss = mgr.get_display_snapshot(14000);
+  CHECK(ss.active && ss.from_studio_transport);
+  CHECK(ss.effective_pos_ms == 200 - 300);  // transport=0 + global 200 - track 300
+
+  mgr.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -331,6 +431,7 @@ int main() {
   test_vocal_reduction_honesty(tmp_dir);
   test_library_and_path_security(tmp_dir);
   test_server_security_and_api(tmp_dir);
+  test_desktop_lyrics_smtc_timing(tmp_dir);
 
   fs::remove_all(tmp_dir, ec);
   if (g_failures > 0) {

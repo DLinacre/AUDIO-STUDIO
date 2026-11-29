@@ -21,6 +21,8 @@ struct DesktopLyricsBridge {
   std::function<studio::copilot::LyricsContextInfo()> get_context;
   std::function<ytl::Lyrics()> get_active_lyrics;
   std::function<int()> get_active_offset_ms;
+  std::function<int64_t()> get_effective_pos_ms;
+  std::function<int(int)> adjust_active_offset_ms;
   std::function<void(const std::string&, const std::string&, const std::string&, const ytl::Lyrics&, int)> set_studio_track;
   std::function<void(const studio::library::StudioSettings&)> apply_settings;
   std::function<void()> retry_desktop_attach;

@@ -197,16 +197,21 @@ while ($true) {
         if ($null -ne $chosen) {
             $lastApp = [string]$chosen.SourceAppUserModelId
         } elseif ($lastApp -ne '') {
+            $kept = $false
             foreach ($s in $sessions) {
                 try {
                     if (([string]$s.SourceAppUserModelId) -ne $lastApp) { continue }
                     $info = $s.GetPlaybackInfo()
-                    if ($null -ne $info -and ([string]$info.PlaybackStatus) -eq 'Paused') {
+                    if ($null -eq $info) { continue }
+                    $stStr = [string]$info.PlaybackStatus
+                    if ($stStr -eq 'Paused' -or $stStr -eq 'Changing') {
                         $chosen = $s
+                        $kept = $true
                         break
                     }
                 } catch { }
             }
+            if (-not $kept) { $lastApp = '' }
         }
 
         if ($null -eq $chosen) {
@@ -251,7 +256,10 @@ while ($true) {
                 $upd = [int64]$stamp.ToUnixTimeMilliseconds()
                 if ($status -eq 'Playing') {
                     $delta = ([DateTimeOffset]::UtcNow - $stamp).TotalSeconds
-                    if ($delta -gt 0) {
+                    if ($delta -gt 600) {
+                        # Timeline has not been updated for >10 minutes while claiming Playing.
+                        $stale = 1
+                    } elseif ($delta -gt 0) {
                         if ($dur -gt 0 -and ($pos + $delta) -gt ($dur + 1.5)) {
                             # The timeline is older than the rest of the track:
                             # it belongs to a previous song or was never

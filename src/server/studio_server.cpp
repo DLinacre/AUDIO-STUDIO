@@ -1060,11 +1060,15 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     auto ctx = bridge_.get_context ? bridge_.get_context() : fallback_ctx_;
     int track_off = bridge_.get_active_offset_ms ? bridge_.get_active_offset_ms()
                                                  : library_.get_track_offset_ms(active_pref_key_);
-    int64_t pos_ms = static_cast<int64_t>(diag.transport_pos_ms) + settings.global_sync_offset_ms + track_off;
+    int64_t pos_ms = bridge_.get_effective_pos_ms
+                         ? bridge_.get_effective_pos_ms()
+                         : (static_cast<int64_t>(diag.transport_pos_ms) + settings.global_sync_offset_ms + track_off);
     int active_idx = -1;
-    for (int i = 0; i < static_cast<int>(lyr.lines.size()); ++i) {
-      if (lyr.lines[static_cast<size_t>(i)].t_ms <= pos_ms) active_idx = i;
-      else break;
+    if (lyr.synced && !lyr.lines.empty()) {
+      for (int i = 0; i < static_cast<int>(lyr.lines.size()); ++i) {
+        if (lyr.lines[static_cast<size_t>(i)].t_ms <= pos_ms) active_idx = i;
+        else break;
+      }
     }
     std::ostringstream os;
     os << "{\"ok\":true,"
@@ -1072,6 +1076,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "\"track_title\":\"" << studio::library::json_escape(ctx.track_title) << "\","
        << "\"track_artist\":\"" << studio::library::json_escape(ctx.track_artist) << "\","
        << "\"synced\":" << (lyr.synced ? "true" : "false") << ","
+       << "\"pos_ms\":" << pos_ms << ","
        << "\"track_offset_ms\":" << track_off << ","
        << "\"active_index\":" << active_idx << ","
        << "\"lines\":[";
@@ -1086,16 +1091,21 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
 
   if (req.method == "POST" && req.path == "/api/lyrics/offset") {
     int delta = static_cast<int>(body_json.get_num("delta_ms", 0.0));
-    int cur = active_pref_key_.empty() ? 0 : library_.get_track_offset_ms(active_pref_key_);
-    int next_off = std::clamp(cur + delta, -60000, 60000);
-    if (!active_pref_key_.empty()) {
-      library_.set_track_offset_ms(active_pref_key_, next_off);
-    }
-    if (bridge_.set_studio_track && !active_track_id_.empty()) {
-      studio::library::TrackEntry t;
-      if (library_.get_track(active_track_id_, t)) {
-        ytl::Lyrics lyr = bridge_.get_active_lyrics ? bridge_.get_active_lyrics() : fallback_lyrics_;
-        bridge_.set_studio_track(t.id, t.title, t.artist, lyr, next_off);
+    int next_off = 0;
+    if (bridge_.adjust_active_offset_ms) {
+      next_off = bridge_.adjust_active_offset_ms(delta);
+    } else {
+      int cur = active_pref_key_.empty() ? 0 : library_.get_track_offset_ms(active_pref_key_);
+      next_off = std::clamp(cur + delta, -60000, 60000);
+      if (!active_pref_key_.empty()) {
+        library_.set_track_offset_ms(active_pref_key_, next_off);
+      }
+      if (bridge_.set_studio_track && !active_track_id_.empty()) {
+        studio::library::TrackEntry t;
+        if (library_.get_track(active_track_id_, t)) {
+          ytl::Lyrics lyr = bridge_.get_active_lyrics ? bridge_.get_active_lyrics() : fallback_lyrics_;
+          bridge_.set_studio_track(t.id, t.title, t.artist, lyr, next_off);
+        }
       }
     }
     return json_resp(200, "{\"ok\":true,\"track_offset_ms\":" + std::to_string(next_off) + "}");

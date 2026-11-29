@@ -287,6 +287,12 @@ int main(int argc, char** argv) {
   bridge.get_context = [&desktop]() { return desktop.get_context(); };
   bridge.get_active_lyrics = [&desktop]() { return desktop.get_active_lyrics(); };
   bridge.get_active_offset_ms = [&desktop]() { return desktop.get_active_offset_ms(); };
+  bridge.get_effective_pos_ms = [&desktop]() {
+    return desktop.get_display_snapshot(studio::win::DesktopLyricsManager::steady_now_ms()).effective_pos_ms;
+  };
+  bridge.adjust_active_offset_ms = [&desktop](int delta_ms) {
+    return desktop.adjust_active_offset_ms(delta_ms);
+  };
   bridge.set_studio_track = [&desktop](const std::string& id, const std::string& title,
                                        const std::string& artist, const ytl::Lyrics& lyr, int off) {
     desktop.set_studio_track(id, title, artist, lyr, off);

@@ -23,7 +23,7 @@ echo "=== [3/3] Priority 3 & 4: Karaoke, Library, Security & Copilot Integration
 g++ -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
   src/audio/formats.cpp src/audio/dsp.cpp src/audio/engine.cpp \
   src/core/core.cc src/karaoke/vocal_processor.cpp src/library/library.cpp \
-  src/copilot/copilot.cpp src/server/studio_server.cpp \
+  src/copilot/copilot.cpp src/server/studio_server.cpp src/win/desktop_lyrics.cpp \
   tests/studio_integration_test.cpp \
   -lpthread -o .build/studio_integration_test
 .build/studio_integration_test
