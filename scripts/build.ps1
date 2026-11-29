@@ -18,15 +18,22 @@ if (-not [string]::IsNullOrWhiteSpace($env:CXX)) {
 $RC = if (Get-Command windres -ErrorAction SilentlyContinue) { "windres" } elseif (Get-Command llvm-rc -ErrorAction SilentlyContinue) { "llvm-rc" } else { $null }
 $ResArgs = @()
 if ($RC -eq "windres") {
+    $ErrorActionPreference = "Continue"
     & windres src\win\app.rc -O coff -o .build\win\app.res
-    if ($LASTEXITCODE -ne 0) { throw "windres failed with exit code $LASTEXITCODE" }
+    $rcExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($rcExit -ne 0) { throw "windres failed with exit code $rcExit" }
     $ResArgs = @(".build\win\app.res")
 } elseif ($RC -eq "llvm-rc") {
+    $ErrorActionPreference = "Continue"
     & llvm-rc /fo .build\win\app.res src\win\app.rc
-    if ($LASTEXITCODE -ne 0) { throw "llvm-rc failed with exit code $LASTEXITCODE" }
+    $rcExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($rcExit -ne 0) { throw "llvm-rc failed with exit code $rcExit" }
     $ResArgs = @(".build\win\app.res")
 }
 
+$ErrorActionPreference = "Continue"
 & $CXX -std=c++17 -O2 -Wall -Wextra -Werror `
   src\audio\formats.cpp src\audio\dsp.cpp src\audio\engine.cpp `
   src\audio\bluetooth_discovery.cpp src\audio\wasapi_backend.cpp `
@@ -36,7 +43,9 @@ if ($RC -eq "windres") {
   -DNOMINMAX -mwindows `
   -lole32 -luuid -lavrt -lwinmm -lwinhttp -lgdiplus -lgdi32 -luser32 -lws2_32 -ldwmapi -lshell32 -lsapi -lbthprops -lbcrypt `
   -o dist\AudioStudio.exe
-if ($LASTEXITCODE -ne 0) { throw "$CXX failed with exit code $LASTEXITCODE" }
+$cxxExit = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($cxxExit -ne 0) { throw "$CXX failed with exit code $cxxExit" }
 
 $PkgDir = Join-Path $Root "dist\LIN4CRE-AudioStudio-win64"
 if (Test-Path $PkgDir) { Remove-Item -Recurse -Force $PkgDir }

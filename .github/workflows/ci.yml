@@ -72,24 +72,18 @@ jobs:
             mingw-w64-ucrt-x86_64-binutils
 
       - name: Native Windows Build (-Wall -Wextra -Werror) & Package
-        shell: pwsh
+        shell: cmd
         env:
           CXX: g++
         run: |
-          if (Test-Path "C:\msys64\ucrt64\bin") {
-            $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
-          }
-          $log = & {
-            $ErrorActionPreference = "Continue"
-            & .\scripts\build.ps1 2>&1
-          } | Out-String
-          Write-Host $log
-          if (-not (Test-Path "dist\LIN4CRE-AudioStudio-win64.zip") -or $LASTEXITCODE -ne 0) {
-            $flat = ($log -split "\r?\n" | Where-Object { $_ -match "error:|warning:|undefined|failed" } | Select-Object -First 15) -join " || "
-            if ([string]::IsNullOrWhiteSpace($flat)) { $flat = ($log -replace "\r?\n", " || ") }
-            Write-Host "::error::$flat"
-            exit 1
-          }
+          set PATH=C:\msys64\ucrt64\bin;%PATH%
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 > build_win.log 2>&1
+          set BUILD_RC=%ERRORLEVEL%
+          type build_win.log
+          if not "%BUILD_RC%"=="0" (
+            powershell -NoProfile -Command "$lines = (Get-Content build_win.log | Where-Object { $_ -match 'error:|warning:|undefined|failed|Exception' } | Select-Object -First 15) -join ' || '; if (-not $lines) { $lines = (Get-Content build_win.log -Tail 15) -join ' || ' }; Write-Host ('::error::' + $lines)"
+            exit %BUILD_RC%
+          )
 
       - name: Run Native Windows Headless Runtime Probe (--verify-windows)
         shell: pwsh
