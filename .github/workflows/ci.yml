@@ -131,8 +131,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          python -m pip install --quiet playwright pillow
-          $py = @'
+          $PSNativeCommandUseErrorActionPreference = $true
+          try {
+            python -m pip install --quiet playwright pillow
+            $py = @'
           import os, re, subprocess, time
           from PIL import Image
           from playwright.sync_api import sync_playwright
@@ -144,7 +146,7 @@ jobs:
           )
           url = None
           t0 = time.time()
-          while time.time() - t0 < 20:
+          while time.time() - t0 < 25:
               line = proc.stdout.readline()
               if not line:
                   if proc.poll() is not None:
@@ -193,9 +195,17 @@ jobs:
               except Exception:
                   proc.kill()
           '@
-          $py | python -
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/screenshots/*.png
-          git commit -m "[skip ci] Add real Windows AudioStudio screenshots"
-          git push origin HEAD:arena/5f4ef91d-audio-studio
+            $pyOut = $py | python - 2>&1
+            $pyRc = $LASTEXITCODE
+            Write-Host ($pyOut -join "`n")
+            if ($pyRc -ne 0) { throw "Screenshot script failed ($pyRc): $($pyOut -join ' | ')" }
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add docs/screenshots/*.png
+            git commit -m "[skip ci] Add real Windows AudioStudio screenshots"
+            $pushOut = git push origin HEAD:arena/5f4ef91d-audio-studio 2>&1
+            Write-Host ($pushOut -join "`n")
+          } catch {
+            Write-Host "::error::$($_.Exception.Message)"
+            throw
+          }
