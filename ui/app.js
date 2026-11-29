@@ -26,7 +26,13 @@ async function api(method, path, body = null) {
     opts.body = JSON.stringify(body);
   }
   const res = await fetch(path, opts);
-  const data = await res.json();
+  const text = await res.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`HTTP ${res.status}: non-JSON response`);
+  }
   if (!res.ok || data.ok === false) {
     throw new Error(data.error || `HTTP ${res.status}`);
   }
@@ -188,8 +194,8 @@ function renderRailDevices(endpoints, devices) {
       is_primary: !!d.is_default,
       enabled: false,
       state: d.is_active ? "standby" : "disconnected",
-      sample_rate: d.sample_rate || 48000,
-      connection_type: d.connection_type || (d.is_bluetooth ? "Bluetooth A2DP" : "Wired / System"),
+      sample_rate: d.sample_rate || 0,
+      connection_type: d.connection_type || (d.is_bluetooth ? "Bluetooth Audio" : "Wired / System"),
       applied_delay_ms: 0
     });
   });
@@ -231,48 +237,100 @@ function renderRailDevices(endpoints, devices) {
   }
 
   if (!list) return;
-  list.textContent = "";
   if (!rows.length) {
+    list.textContent = "";
     list.appendChild(el("div", "hint", "No audio outputs detected yet. Click Scan Bluetooth to probe WASAPI endpoints."));
     return;
   }
 
+  // Remove stale empty hint if present
+  const hintOnly = list.querySelector(":scope > .hint");
+  if (hintOnly) hintOnly.remove();
+
+  // Incremental DOM reconciliation keyed by device id (preserves focus, keyboard nav, and user state!)
+  const existingById = new Map();
+  Array.from(list.children).forEach(node => {
+    if (node.dataset && node.dataset.devId) existingById.set(node.dataset.devId, node);
+  });
+
+  const keepIds = new Set();
   rows.forEach(ep => {
-    const item = el("div", "rail-dev-item");
+    keepIds.add(ep.id);
     const ledCls = ep.is_connected === false ? "led-off" : (ep.enabled ? (ep.is_bluetooth ? "led-bt" : "led-on") : "led-off");
     const tag = ep.is_bluetooth
-      ? (ep.is_hands_free ? "BT Voice" : (ep.is_connected === false ? "BT Offline" : "Bluetooth"))
+      ? (ep.bt_profile_label || (ep.is_hands_free ? "BT Hands-Free" : (ep.is_connected === false ? "BT Offline" : "Bluetooth Audio")))
       : (ep.is_primary ? "Primary" : "Wired");
+    const srText = (ep.sample_rate && ep.sample_rate > 0) ? `${ep.sample_rate} Hz` : "Rate unknown";
 
-    const left = el("div", "rail-dev-left");
-    left.appendChild(el("span", `led ${ledCls}`));
-    const meta = el("div");
-    meta.style.minWidth = "0";
-    const nameDiv = el("div", "rail-dev-name", ep.name || ep.id);
-    nameDiv.title = ep.name || ep.id;
-    meta.appendChild(nameDiv);
-    meta.appendChild(el("div", "rail-dev-sub", `${tag} · ${ep.sample_rate || 48000} Hz`));
-    left.appendChild(meta);
+    let item = existingById.get(ep.id);
+    if (!item) {
+      item = el("div", "rail-dev-item");
+      item.dataset.devId = ep.id;
 
-    const lbl = el("label", "btn-row");
-    lbl.style.flexShrink = "0";
-    const chk = el("input");
-    chk.type = "checkbox";
-    chk.checked = !!ep.enabled;
-    chk.disabled = ep.is_connected === false;
-    chk.addEventListener("change", e => {
-      api("POST", "/api/routing/endpoint", { id: ep.id, enabled: e.target.checked })
-        .then(() => {
-          showToast(`${e.target.checked ? "Enabled" : "Disabled"} "${ep.name || ep.id}"`);
-          refreshState();
-        })
-        .catch(err => showToast(err.message, true));
-    });
-    lbl.appendChild(chk);
+      const left = el("div", "rail-dev-left");
+      const led = el("span", `led ${ledCls}`);
+      led.dataset.role = "led";
+      left.appendChild(led);
 
-    item.appendChild(left);
-    item.appendChild(lbl);
-    list.appendChild(item);
+      const meta = el("div");
+      meta.style.minWidth = "0";
+      const nameDiv = el("div", "rail-dev-name", ep.name || ep.id);
+      nameDiv.dataset.role = "name";
+      nameDiv.title = ep.name || ep.id;
+      meta.appendChild(nameDiv);
+      const subDiv = el("div", "rail-dev-sub", `${tag} · ${srText}`);
+      subDiv.dataset.role = "sub";
+      meta.appendChild(subDiv);
+      left.appendChild(meta);
+
+      const lbl = el("label", "btn-row");
+      lbl.style.flexShrink = "0";
+      const chk = el("input");
+      chk.type = "checkbox";
+      chk.dataset.role = "chk";
+      chk.checked = !!ep.enabled;
+      chk.disabled = ep.is_connected === false;
+      chk.addEventListener("change", e => {
+        const curId = item.dataset.devId;
+        const curName = item.querySelector('[data-role="name"]').textContent;
+        api("POST", "/api/routing/endpoint", { id: curId, enabled: e.target.checked })
+          .then(() => {
+            showToast(`${e.target.checked ? "Enabled" : "Disabled"} "${curName || curId}"`);
+            refreshState();
+          })
+          .catch(err => {
+            e.target.checked = !e.target.checked;
+            showToast(err.message, true);
+          });
+      });
+      lbl.appendChild(chk);
+
+      item.appendChild(left);
+      item.appendChild(lbl);
+      list.appendChild(item);
+    } else {
+      const led = item.querySelector('[data-role="led"]');
+      const nameDiv = item.querySelector('[data-role="name"]');
+      const subDiv = item.querySelector('[data-role="sub"]');
+      const chk = item.querySelector('[data-role="chk"]');
+      const nextLed = `led ${ledCls}`;
+      if (led && led.className !== nextLed) led.className = nextLed;
+      const nextName = ep.name || ep.id;
+      if (nameDiv && nameDiv.textContent !== nextName) {
+        nameDiv.textContent = nextName;
+        nameDiv.title = nextName;
+      }
+      const nextSub = `${tag} · ${srText}`;
+      if (subDiv && subDiv.textContent !== nextSub) subDiv.textContent = nextSub;
+      if (chk) {
+        if (document.activeElement !== chk) chk.checked = !!ep.enabled;
+        chk.disabled = ep.is_connected === false;
+      }
+    }
+  });
+
+  existingById.forEach((node, id) => {
+    if (!keepIds.has(id)) node.remove();
   });
 }
 
@@ -298,7 +356,8 @@ function renderEndpoints(endpoints) {
     if (ep.is_primary) infoRow.appendChild(el("span", "badge badge-glow", "Primary"));
     infoRow.appendChild(el("span", `badge ${stateCls}`, ep.state));
     infoRow.appendChild(el("span", "badge", typeLabel));
-    infoRow.appendChild(el("span", "mono", `${ep.sample_rate} Hz · ${ep.format} · ${ep.channels}ch`));
+    const srText = ep.sample_rate > 0 ? `${ep.sample_rate} Hz` : "Rate unknown";
+    infoRow.appendChild(el("span", "mono", `${srText} · ${ep.format || "Unknown"} · ${ep.channels || 2}ch`));
 
     const actRow = el("div", "btn-row");
     const priBtn = el("button", "btn btn-ghost btn-sm", "Set Primary");
@@ -327,10 +386,10 @@ function renderEndpoints(endpoints) {
     top.appendChild(actRow);
 
     const stats = el("div", "mono",
-      `Total Pipeline Delay: ${ep.total_delay_ms.toFixed(1)} ms ` +
-      `(WASAPI ${ep.endpoint_latency_ms.toFixed(1)} + BT ${ep.bluetooth_latency_ms.toFixed(1)} + Offset ${ep.user_offset_ms.toFixed(1)}) ` +
-      `| Applied Sync Delay: ${ep.applied_delay_ms.toFixed(1)} ms ` +
-      `| Drift: ${ep.drift_ppm.toFixed(1)} ppm | ASRC: ${ep.resampling_ratio.toFixed(6)}`);
+      `Total Pipeline Delay: ${Number(ep.total_delay_ms || 0).toFixed(1)} ms ` +
+      `(WASAPI ${Number(ep.endpoint_latency_ms || 0).toFixed(1)} + BT ${Number(ep.bluetooth_latency_ms || 0).toFixed(1)} + Offset ${Number(ep.user_offset_ms || 0).toFixed(1)}) ` +
+      `| Applied Sync Delay: ${Number(ep.applied_delay_ms || 0).toFixed(1)} ms ` +
+      `| Drift: ${Number(ep.drift_ppm || 0).toFixed(1)} ppm | ASRC: ${Number(ep.resampling_ratio || 1).toFixed(6)}`);
 
     const ctrls = el("div", "endpoint-controls");
     const mkInput = (label, attrs, evt, fn) => {
@@ -426,10 +485,13 @@ async function refreshState() {
     const s = await api("GET", "/api/state");
     lastState = s;
     document.body.dataset.theme = s.settings.ui_theme || "cyberpunk";
-    document.getElementById("uiThemeSelect").value = s.settings.ui_theme || "cyberpunk";
+    const themeSel = document.getElementById("uiThemeSelect");
+    if (themeSel && document.activeElement !== themeSel) {
+      themeSel.value = s.settings.ui_theme || "cyberpunk";
+    }
 
     const totalUnd = s.endpoints.reduce((a, b) => a + b.underruns, 0);
-    const activeEps = s.endpoints.filter(e => e.enabled && e.state === "active");
+    const activeEps = s.endpoints.filter(e => e.enabled && String(e.state || "").toLowerCase() === "active");
     const maxDelayDiff = activeEps.length > 1
       ? Math.max(...activeEps.map(e => e.applied_delay_ms)) - Math.min(...activeEps.map(e => e.applied_delay_ms))
       : 0;
@@ -438,17 +500,26 @@ async function refreshState() {
     const pill = document.getElementById("engineStatusPill");
     if (s.paused) {
       healthDot.className = "health-dot paused";
-      pill.textContent = "Engine Paused";
+      pill.textContent = "Engine paused";
     } else if (s.engine_errors > 0 && activeEps.length === 0) {
       healthDot.className = "health-dot err";
-      pill.textContent = "Check Diagnostics";
+      pill.textContent = "Audio error";
+    } else if (s.endpoints.some(e => e.enabled && String(e.state || "").toLowerCase() === "recovering")) {
+      healthDot.className = "health-dot paused";
+      pill.textContent = "Recovering";
+    } else if (s.endpoints.some(e => e.enabled && String(e.state || "").toLowerCase() === "disconnected")) {
+      healthDot.className = "health-dot err";
+      pill.textContent = "Device disconnected";
+    } else if (activeEps.length === 0) {
+      healthDot.className = "health-dot err";
+      pill.textContent = "No active output";
     } else {
       healthDot.className = "health-dot";
-      pill.textContent = "All Systems Online";
+      pill.textContent = "All systems operational";
     }
 
     document.getElementById("enginePauseBtn").textContent = s.paused ? "Resume Engine" : "Pause Engine";
-    document.getElementById("sidebarClockStat").textContent = `${s.sample_rate} Hz · ${totalUnd} underruns`;
+    document.getElementById("sidebarClockStat").textContent = `${s.sample_rate > 0 ? s.sample_rate + " Hz" : "Rate unknown"} · ${totalUnd} underruns`;
 
     document.getElementById("meterL").style.width = `${Math.min(100, s.peak_left * 100)}%`;
     document.getElementById("meterR").style.width = `${Math.min(100, s.peak_right * 100)}%`;
@@ -463,8 +534,9 @@ async function refreshState() {
     }
 
     document.getElementById("npTimeLabel").textContent = `${fmtMs(s.transport_pos_ms)} / ${fmtMs(s.transport_duration_ms)}`;
-    if (s.transport_duration_ms > 0) {
-      document.getElementById("npSeekSlider").value = Math.round((s.transport_pos_ms / s.transport_duration_ms) * 1000);
+    const seekEl = document.getElementById("npSeekSlider");
+    if (seekEl && s.transport_duration_ms > 0 && document.activeElement !== seekEl) {
+      seekEl.value = Math.round((s.transport_pos_ms / s.transport_duration_ms) * 1000);
     }
 
     document.getElementById("desktopAttachBadge").textContent = s.lyrics.desktop_phase || "unknown";
@@ -488,17 +560,17 @@ async function refreshState() {
     document.getElementById("npMicHz").textContent = `${s.mic_pitch_hz.toFixed(1)} Hz`;
     document.getElementById("npMicStateBadge").textContent = s.mic_enabled ? "Mic Live" : "Mic Off";
 
-    updateCalibrationSelectors(s.endpoints, scannedDevices);
+    updateCalibrationSelectors(s.endpoints, lastDevices);
     renderCalibrationStatus(s.calibration);
 
     // Right rail diagnostics summary
-    document.getElementById("railDiagSr").textContent = `${s.sample_rate} Hz`;
+    document.getElementById("railDiagSr").textContent = s.sample_rate > 0 ? `${s.sample_rate} Hz` : "Rate unknown";
     document.getElementById("railDiagEndpoints").textContent = `${activeEps.length} / ${s.endpoints.length}`;
     document.getElementById("railDiagUnderruns").textContent = `${totalUnd}`;
     document.getElementById("railDiagSync").textContent = activeEps.length > 1
       ? `Offset Δ ${maxDelayDiff.toFixed(1)} ms`
       : (activeEps.length === 1 ? "Single Output" : "Idle");
-    document.getElementById("railDiagBadge").textContent = s.paused ? "Paused" : (totalUnd > 0 ? "Check" : "Healthy");
+    document.getElementById("railDiagBadge").textContent = s.paused ? "Paused" : (totalUnd > 0 ? "Check" : (activeEps.length > 0 ? "Healthy" : "Standby"));
     document.getElementById("railSyncBadge").textContent = activeEps.length > 0 ? `${activeEps.length} Active` : "Standby";
     document.getElementById("railDriftSummary").textContent = activeEps.length
       ? `Max Delay Δ: ${maxDelayDiff.toFixed(1)} ms · Natural Flat Bypass`
@@ -519,6 +591,10 @@ async function refreshState() {
   } catch (err) {
     document.getElementById("engineStatusPill").textContent = "Disconnected";
     document.getElementById("engineHealthDot").className = "health-dot err";
+    const railBadge = document.getElementById("railDiagBadge");
+    if (railBadge) railBadge.textContent = "Offline";
+    const railSum = document.getElementById("railDriftSummary");
+    if (railSum) railSum.textContent = err && err.message ? `Backend unreachable: ${err.message}` : "Backend unreachable";
   }
 }
 
@@ -551,7 +627,7 @@ async function refreshLibrary() {
             .catch(e => showToast(e.message, true)));
         const aBtn = el("button", "btn btn-ghost btn-sm", "+Queue");
         aBtn.addEventListener("click", () =>
-          api("POST", "/api/queue", { action: "add", track_id: t.id }).then(refreshLibrary));
+          api("POST", "/api/queue", { action: "add", track_id: t.id }).then(refreshLibrary).catch(handleApiErr));
         btns.appendChild(pBtn);
         btns.appendChild(aBtn);
 
@@ -596,13 +672,17 @@ async function refreshLibrary() {
       });
       const qB = el("button", "btn btn-ghost btn-sm", "+ Queue");
       qB.addEventListener("click", async () => {
-        await api("POST", "/api/queue", { action: "add", track_id: t.id });
-        refreshLibrary();
+        try {
+          await api("POST", "/api/queue", { action: "add", track_id: t.id });
+          refreshLibrary();
+        } catch (e) { handleApiErr(e); }
       });
       const delB = el("button", "btn btn-ghost btn-sm", "Delete");
       delB.addEventListener("click", async () => {
-        await api("DELETE", `/api/library/${encodeURIComponent(t.id)}`);
-        refreshLibrary();
+        try {
+          await api("DELETE", `/api/library/${encodeURIComponent(t.id)}`);
+          refreshLibrary();
+        } catch (e) { handleApiErr(e); }
       });
       btns.appendChild(playB);
       btns.appendChild(instB);
@@ -651,41 +731,48 @@ async function refreshLibrary() {
       div.appendChild(top);
       cWrap.appendChild(div);
     });
-  } catch (e) {}
+  } catch (e) {
+    const lib = document.getElementById("libraryList");
+    if (lib) lib.appendChild(el("div", "hint", `Could not load library: ${e.message}`));
+  }
+}
+
+function handleApiErr(err) {
+  showToast(err && err.message ? err.message : "Request failed", true);
 }
 
 // Wire transport & overview controls
 document.getElementById("masterVolSlider").addEventListener("input", e =>
-  api("POST", "/api/transport/control", { master_volume: Number(e.target.value) }).catch(() => {}));
+  api("POST", "/api/transport/control", { master_volume: Number(e.target.value) }).catch(handleApiErr));
 document.getElementById("masterMuteBtn").addEventListener("click", () =>
-  api("POST", "/api/transport/control", { master_muted: !(lastState && lastState.master_muted) }).catch(() => {}));
+  api("POST", "/api/transport/control", { master_muted: !(lastState && lastState.master_muted) }).catch(handleApiErr));
 document.getElementById("enginePauseBtn").addEventListener("click", () =>
-  api("POST", "/api/routing/mode", { paused: !(lastState && lastState.paused) }).catch(() => {}));
+  api("POST", "/api/routing/mode", { paused: !(lastState && lastState.paused) }).catch(handleApiErr));
 
 document.getElementById("npPlayBtn").addEventListener("click", () =>
-  api("POST", "/api/transport/control", { playing: !(lastState && lastState.transport_playing) }).catch(() => {}));
+  api("POST", "/api/transport/control", { playing: !(lastState && lastState.transport_playing) }).catch(handleApiErr));
 document.getElementById("npPrevBtn").addEventListener("click", () =>
-  api("POST", "/api/transport/control", { seek_ms: 0 }).catch(() => {}));
+  api("POST", "/api/transport/control", { seek_ms: 0 }).catch(handleApiErr));
 document.getElementById("npNextBtn").addEventListener("click", () =>
-  api("POST", "/api/queue", { action: "next" }).then(r => { showToast(`Playing "${r.title}"`); refreshLibrary(); }).catch(e => showToast(e.message, true)));
+  api("POST", "/api/queue", { action: "next" }).then(r => { showToast(`Playing "${r.title}"`); refreshLibrary(); }).catch(handleApiErr));
 
 document.getElementById("npSeekSlider").addEventListener("change", e => {
   if (!lastState || !lastState.transport_duration_ms) return;
   const ms = (Number(e.target.value) / 1000) * lastState.transport_duration_ms;
-  api("POST", "/api/transport/control", { seek_ms: ms }).catch(() => {});
+  api("POST", "/api/transport/control", { seek_ms: ms }).catch(handleApiErr);
 });
 document.getElementById("npSpeedSlider").addEventListener("input", e => {
   document.getElementById("npSpeedVal").textContent = `${Number(e.target.value).toFixed(2)}x`;
-  api("POST", "/api/transport/control", { speed: Number(e.target.value) }).catch(() => {});
+  api("POST", "/api/transport/control", { speed: Number(e.target.value) }).catch(handleApiErr);
 });
 document.getElementById("npPitchSlider").addEventListener("input", e => {
   document.getElementById("npPitchVal").textContent = `${e.target.value} st`;
-  api("POST", "/api/transport/control", { pitch: Number(e.target.value) }).catch(() => {});
+  api("POST", "/api/transport/control", { pitch: Number(e.target.value) }).catch(handleApiErr);
 });
 document.getElementById("npVocalSlider").addEventListener("input", e => {
   const v = Number(e.target.value);
   setVocalUi(v);
-  api("POST", "/api/transport/control", { vocal_mix: v }).catch(() => {});
+  api("POST", "/api/transport/control", { vocal_mix: v }).catch(handleApiErr);
 });
 
 function setVocalUi(v) {
@@ -701,7 +788,7 @@ document.querySelectorAll("[data-vocal-preset]").forEach(btn => {
   btn.addEventListener("click", () => {
     const v = Number(btn.dataset.vocalPreset);
     setVocalUi(v);
-    api("POST", "/api/transport/control", { vocal_mix: v }).catch(() => {});
+    api("POST", "/api/transport/control", { vocal_mix: v }).catch(handleApiErr);
   });
 });
 document.getElementById("openKaraokeQuickBtn").addEventListener("click", () => activateTab("karaoke"));
@@ -710,14 +797,14 @@ document.getElementById("openKaraokeQuickBtn").addEventListener("click", () => a
 document.getElementById("scanDevicesBtn").addEventListener("click", () => scanDevices(true));
 document.getElementById("railScanBtBtn").addEventListener("click", () => scanDevices(true));
 document.getElementById("railTestChimeBtn").addEventListener("click", () =>
-  api("POST", "/api/routing/test-tone").then(() => showToast("Playing stereo sync test chime...")));
+  api("POST", "/api/routing/test-tone").then(() => showToast("Playing stereo sync test chime...")).catch(handleApiErr));
 
 document.getElementById("modeLoopbackBtn").addEventListener("click", () =>
-  api("POST", "/api/routing/mode", { mode: "loopback" }).then(() => showToast("Switched to System Loopback Mirror")));
+  api("POST", "/api/routing/mode", { mode: "loopback" }).then(() => showToast("Switched to System Loopback Mirror")).catch(handleApiErr));
 document.getElementById("modeTransportBtn").addEventListener("click", () =>
-  api("POST", "/api/routing/mode", { mode: "studio_transport" }).then(() => showToast("Switched to Studio Transport")));
+  api("POST", "/api/routing/mode", { mode: "studio_transport" }).then(() => showToast("Switched to Studio Transport")).catch(handleApiErr));
 document.getElementById("syncToneBtn").addEventListener("click", () =>
-  api("POST", "/api/routing/test-tone").then(() => showToast("Playing stereo sync test chime...")));
+  api("POST", "/api/routing/test-tone").then(() => showToast("Playing stereo sync test chime...")).catch(handleApiErr));
 document.getElementById("calibrateBtn").addEventListener("click", () => {
   const targetId = document.getElementById("calTargetSelect").value;
   const micId = document.getElementById("calMicSelect").value;
@@ -725,10 +812,10 @@ document.getElementById("calibrateBtn").addEventListener("click", () => {
     action: "start",
     target_endpoint_id: targetId,
     mic_device_id: micId
-  }).then(r => showToast(r.note || "Acoustic calibration started.")).catch(e => showToast(e.message, true));
+  }).then(r => showToast(r.note || "Acoustic calibration started.")).catch(handleApiErr);
 });
 document.getElementById("calCancelBtn").addEventListener("click", () =>
-  api("POST", "/api/routing/calibrate", { action: "cancel" }).then(r => showToast(r.note)));
+  api("POST", "/api/routing/calibrate", { action: "cancel" }).then(r => showToast(r.note)).catch(handleApiErr));
 document.getElementById("calApplyBtn").addEventListener("click", () => {
   const targetId = document.getElementById("calTargetSelect").value;
   api("POST", "/api/routing/calibrate", {
@@ -737,7 +824,7 @@ document.getElementById("calApplyBtn").addEventListener("click", () => {
   }).then(r => {
     showToast(`Applied measured offset: ${Number(r.applied_offset_ms).toFixed(1)} ms`);
     refreshState();
-  }).catch(e => showToast(e.message, true));
+  }).catch(handleApiErr);
 });
 
 // Desktop Lyrics controls
@@ -750,9 +837,9 @@ document.getElementById("dlApplyBtn").addEventListener("click", () =>
     theme_index: Number(document.getElementById("dlThemeSelect").value),
     font_scale: Number(document.getElementById("dlFontSlider").value),
     global_sync_offset_ms: Number(document.getElementById("dlOffsetInput").value)
-  }).then(() => showToast("Desktop lyrics settings saved.")));
+  }).then(() => showToast("Desktop lyrics settings saved.")).catch(handleApiErr));
 document.getElementById("dlRetryBtn").addEventListener("click", () =>
-  api("POST", "/api/lyrics/desktop", { retry_attach: true }).then(() => showToast("Triggered wallpaper attachment retry.")));
+  api("POST", "/api/lyrics/desktop", { retry_attach: true }).then(() => showToast("Triggered wallpaper attachment retry.")).catch(handleApiErr));
 
 let activeTrackId = "";
 let lastLookupLrc = null;
@@ -786,7 +873,12 @@ async function refreshLyrics() {
       const snippet = l.lines.slice(activeIdx, activeIdx + 2).map(x => x.text || "♪").join("\n");
       miniPrev.textContent = snippet || "Lyrics Ready";
     }
-  } catch (e) {}
+  } catch (e) {
+    const stage = document.getElementById("npLyricsStage");
+    if (stage && !stage.children.length) {
+      stage.appendChild(el("div", "lyric-muted", `Lyrics unavailable: ${e.message}`));
+    }
+  }
 }
 
 document.getElementById("npOffMinusBtn").addEventListener("click", () =>
@@ -816,32 +908,37 @@ document.getElementById("lrcLookupBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("lrcSaveActiveBtn").addEventListener("click", async () => {
-  if (!activeTrackId) return showToast("Load a local track into Studio Transport first.", true);
-  if (!lastLookupLrc || !lastLookupLrc.lines || !lastLookupLrc.lines.length) {
-    return showToast("Search LRCLIB first.", true);
-  }
-  const lrc = lastLookupLrc.lines.map(l => {
-    const ms = Math.max(0, Math.floor(l.t_ms));
-    const m = Math.floor(ms / 60000);
-    const s = Math.floor((ms % 60000) / 1000);
-    const cs = Math.floor((ms % 1000) / 10);
-    return `[${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}]${l.text}`;
-  }).join("\n");
-  await api("POST", "/api/library/lyrics", { track_id: activeTrackId, lyrics: lrc, synced: !!lastLookupLrc.synced, source: "lrclib" });
-  showToast("Attached LRCLIB lyrics to active track.");
-  refreshLyrics();
-  refreshLibrary();
+  try {
+    if (!activeTrackId) return showToast("Load a local track into Studio Transport first.", true);
+    if (!lastLookupLrc || !lastLookupLrc.lines || !lastLookupLrc.lines.length) {
+      return showToast("Search LRCLIB first.", true);
+    }
+    const lrc = lastLookupLrc.lines.map(l => {
+      const ms = Math.max(0, Math.floor(l.t_ms));
+      const m = Math.floor(ms / 60000);
+      const s = Math.floor((ms % 60000) / 1000);
+      const cs = Math.floor((ms % 1000) / 10);
+      return `[${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}]${l.text}`;
+    }).join("\n");
+    const r = await api("POST", "/api/library/lyrics", { track_id: activeTrackId, lyrics: lrc, synced: !!lastLookupLrc.synced, source: "lrclib" });
+    void r;
+    showToast("Attached LRCLIB lyrics to active track.");
+    refreshLyrics();
+    refreshLibrary();
+  } catch (e) { handleApiErr(e); }
 });
 
 document.getElementById("saveCustomLrcBtn").addEventListener("click", async () => {
-  if (!activeTrackId) return showToast("Load a local track into Studio Transport first.", true);
-  const txt = document.getElementById("customLrcInput").value;
-  if (!txt.trim()) return showToast("Paste LRC or plain lyrics first.", true);
-  const synced = /\[\d{1,2}:\d{2}/.test(txt);
-  await api("POST", "/api/library/lyrics", { track_id: activeTrackId, lyrics: txt, synced, source: "manual" });
-  showToast("Saved custom lyrics to active track.");
-  refreshLyrics();
-  refreshLibrary();
+  try {
+    if (!activeTrackId) return showToast("Load a local track into Studio Transport first.", true);
+    const txt = document.getElementById("customLrcInput").value;
+    if (!txt.trim()) return showToast("Paste LRC or plain lyrics first.", true);
+    const synced = /\[\d{1,2}:\d{2}/.test(txt);
+    await api("POST", "/api/library/lyrics", { track_id: activeTrackId, lyrics: txt, synced, source: "manual" });
+    showToast("Saved custom lyrics to active track.");
+    refreshLyrics();
+    refreshLibrary();
+  } catch (e) { handleApiErr(e); }
 });
 
 document.getElementById("exportDiagBtn").addEventListener("click", async () => {
@@ -882,7 +979,7 @@ document.getElementById("libSearchInput").addEventListener("input", refreshLibra
 document.getElementById("queueNextBtn").addEventListener("click", () =>
   api("POST", "/api/queue", { action: "next" }).then(r => { showToast(`Playing "${r.title}"`); refreshLibrary(); }).catch(e => showToast(e.message, true)));
 document.getElementById("queueClearBtn").addEventListener("click", () =>
-  api("POST", "/api/queue", { action: "clear" }).then(refreshLibrary));
+  api("POST", "/api/queue", { action: "clear" }).then(refreshLibrary).catch(handleApiErr));
 
 async function askCopilot(question, compactTarget = false) {
   const box = document.getElementById("copilotAnswerBox");
@@ -902,10 +999,12 @@ async function askCopilot(question, compactTarget = false) {
       b.textContent = a.label;
       b.title = a.description;
       b.addEventListener("click", async () => {
-        if (a.requires_confirmation && !confirm(`${a.label}\n\n${a.description}\n\nApply this repair now?`)) return;
-        const applyRes = await api("POST", "/api/copilot/apply", { action_id: a.id });
-        showToast(applyRes.message);
-        refreshState();
+        try {
+          if (a.requires_confirmation && !confirm(`${a.label}\n\n${a.description}\n\nApply this repair now?`)) return;
+          const applyRes = await api("POST", "/api/copilot/apply", { action_id: a.id });
+          showToast(applyRes.message);
+          refreshState();
+        } catch (e) { handleApiErr(e); }
       });
       actRow.appendChild(b);
     });
@@ -924,7 +1023,9 @@ document.getElementById("railCopilotSendBtn").addEventListener("click", () =>
   askCopilot(document.getElementById("railCopilotInput").value.trim(), true));
 
 document.getElementById("copilotEnableChk").addEventListener("change", e =>
-  api("POST", "/api/settings", { copilot_enabled: e.target.checked }).then(() => showToast("Copilot preference updated.")));
+  api("POST", "/api/settings", { copilot_enabled: e.target.checked })
+    .then(() => showToast("Copilot preference updated."))
+    .catch(err => { e.target.checked = !e.target.checked; handleApiErr(err); }));
 document.getElementById("copilotSaveCfgBtn").addEventListener("click", () => {
   const bk = document.getElementById("copilotBackendSelect").value;
   const ep = document.getElementById("copilotEndpointInput").value.trim();
@@ -939,7 +1040,7 @@ document.getElementById("copilotSaveCfgBtn").addEventListener("click", () => {
   }).catch(e => showToast(e.message, true));
 });
 document.getElementById("uiThemeSelect").addEventListener("change", e =>
-  api("POST", "/api/settings", { ui_theme: e.target.value }).then(refreshState));
+  api("POST", "/api/settings", { ui_theme: e.target.value }).then(refreshState).catch(handleApiErr));
 
 function refreshCopilotStatus() {
   api("GET", "/api/copilot/status").then(d => {
@@ -953,7 +1054,10 @@ function refreshCopilotStatus() {
       `Ollama (${d.ollama_endpoint || "127.0.0.1:11434"}): ${d.ollama_reachable ? "Connected (" + (d.installed_models || []).join(", ") + ")" : "Not running"} | ` +
       `llama.cpp (${d.llama_cpp_endpoint || "127.0.0.1:8080"}): ${d.llama_cpp_reachable ? "Connected" : "Not running"} | ` +
       `Windows Speech: ${d.speech_available ? "Available" : "Windows-only"}`;
-  }).catch(() => {});
+  }).catch(err => {
+    const probe = document.getElementById("copilotProbeInfo");
+    if (probe) probe.textContent = `Copilot status unavailable: ${err.message}`;
+  });
 }
 refreshCopilotStatus();
 
