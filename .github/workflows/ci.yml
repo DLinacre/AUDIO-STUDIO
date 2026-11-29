@@ -131,9 +131,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
+          $PSNativeCommandUseErrorActionPreference = $false
           try {
             python -m pip install --quiet playwright pillow
+            if ($LASTEXITCODE -ne 0) { throw "pip install failed ($LASTEXITCODE)" }
             $py = @'
           import os, re, subprocess, time
           from PIL import Image
@@ -146,13 +147,15 @@ jobs:
           )
           url = None
           t0 = time.time()
+          seen = []
           while time.time() - t0 < 25:
               line = proc.stdout.readline()
               if not line:
                   if proc.poll() is not None:
-                      raise RuntimeError(f"AudioStudio exited early with {proc.returncode}")
+                      raise RuntimeError(f"AudioStudio exited early ({proc.returncode}): {' | '.join(seen)}")
                   time.sleep(0.1)
                   continue
+              seen.append(line.strip())
               print(line.strip(), flush=True)
               m = re.search(r"(http://127\.0\.0\.1:\d+/\?token=[0-9a-f]+)", line)
               if m:
@@ -160,7 +163,7 @@ jobs:
                   break
           if not url:
               proc.terminate()
-              raise RuntimeError("Timed out waiting for authorized URL from AudioStudio.exe")
+              raise RuntimeError(f"Timed out waiting for URL; saw: {' | '.join(seen)}")
 
           shots = [
               (None, "docs/screenshots/01-now-playing.png"),
@@ -203,8 +206,11 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add docs/screenshots/*.png
             git commit -m "[skip ci] Add real Windows AudioStudio screenshots"
+            if ($LASTEXITCODE -ne 0) { throw "git commit failed ($LASTEXITCODE)" }
             $pushOut = git push origin HEAD:arena/5f4ef91d-audio-studio 2>&1
+            $pushRc = $LASTEXITCODE
             Write-Host ($pushOut -join "`n")
+            if ($pushRc -ne 0) { throw "git push failed ($pushRc): $($pushOut -join ' | ')" }
           } catch {
             Write-Host "::error::$($_.Exception.Message)"
             throw
