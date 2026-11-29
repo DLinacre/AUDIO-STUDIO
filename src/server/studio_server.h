@@ -1,0 +1,88 @@
+#pragma once
+
+#include "../audio/engine.h"
+#include "../audio/wasapi_backend.h"
+#include "../copilot/copilot.h"
+#include "../karaoke/vocal_processor.h"
+#include "../library/library.h"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace studio::server {
+
+struct DesktopLyricsBridge {
+  std::function<studio::copilot::LyricsContextInfo()> get_context;
+  std::function<void(const studio::library::StudioSettings&)> apply_settings;
+  std::function<void()> retry_desktop_attach;
+  std::function<std::vector<studio::audio::DeviceDescriptor>()> enumerate_devices;
+};
+
+struct HttpRequest {
+  std::string method;
+  std::string path;       // path without query string
+  std::string query;      // raw query string
+  std::map<std::string, std::string> headers;  // lower-cased keys
+  std::string body;
+};
+
+struct HttpResponse {
+  int status = 200;
+  std::string content_type = "application/json; charset=utf-8";
+  std::string body;
+  std::map<std::string, std::string> extra_headers;
+};
+
+// Embedded security-hardened localhost HTTP server (127.0.0.1 only).
+class StudioServer {
+ public:
+  StudioServer(studio::audio::AudioEngine& engine,
+               studio::library::MusicLibrary& library,
+               const std::string& ui_dir,
+               DesktopLyricsBridge bridge = {});
+  ~StudioServer();
+
+  bool start(uint16_t preferred_port = 0);  // 0 = ephemeral 127.0.0.1 port
+  void stop();
+
+  uint16_t port() const { return port_; }
+  std::string token() const { return session_token_; }
+  std::string base_url() const;
+  std::string authorized_ui_url() const;
+
+  // Exposed for direct unit/security testing without network sockets
+  HttpResponse handle_http_request(const HttpRequest& req);
+
+ private:
+  void accept_loop();
+  void handle_client(intptr_t sock_fd);
+  bool validate_security(const HttpRequest& req, std::string& reject_reason) const;
+  HttpResponse route_api(const HttpRequest& req);
+  HttpResponse serve_static(const HttpRequest& req);
+
+  studio::audio::AudioEngine& engine_;
+  studio::library::MusicLibrary& library_;
+  std::string ui_dir_;
+  DesktopLyricsBridge bridge_;
+  std::string session_token_;
+  uint16_t port_ = 0;
+
+  std::atomic<bool> running_{false};
+  intptr_t listen_fd_ = -1;
+  std::thread accept_thread_;
+
+  std::mutex process_mu_;
+  std::atomic<int> active_jobs_{0};
+  static constexpr int kMaxConcurrentJobs = 2;
+
+  ytl::LrclibRateLimiter lrclib_rl_;
+  std::mutex rl_mu_;
+};
+
+}  // namespace studio::server

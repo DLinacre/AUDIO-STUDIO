@@ -1,0 +1,14 @@
+.build/
+.venv/
+dist/
+*.exe
+*.res
+*.pdb
+*.lib
+*.obj
+*.o
+node_modules/
+media/*.mp3
+media/*.wav
+!media/.gitkeep
+Unselected files/
