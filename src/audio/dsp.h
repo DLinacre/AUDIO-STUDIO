@@ -126,6 +126,7 @@ class ContinuousResampler {
 
   void reset(double sample_rate_out);
   void push(const float* interleaved_stereo, size_t frames);
+  void push_silence(size_t frames);
 
   // Number of unread input frames ahead of the fractional read cursor.
   double buffered_frames() const;
@@ -262,6 +263,29 @@ class YinPitchDetector {
  private:
   uint32_t sample_rate_ = 48000;
   size_t window_size_ = 2048;
+  mutable std::vector<double> diff_;
+  mutable std::vector<double> cmndf_;
+};
+
+// Real-time stereo dual-grain Hann-windowed pitch shifter with zero heap
+// allocations inside process(). Keeps output frame count == input frame count
+// so song duration is completely independent of pitch adjustment.
+class StereoPitchShifter {
+ public:
+  static constexpr size_t kBufFrames = 4096;  // power of 2
+  static constexpr size_t kWindowFrames = 2048;
+
+  StereoPitchShifter();
+  void reset();
+  void process(const float* in_stereo, float* out_stereo, size_t frames, double pitch_ratio);
+
+ private:
+  float read_interp(size_t ch, double delay_samples) const;
+
+  std::vector<float> buf_l_;
+  std::vector<float> buf_r_;
+  size_t write_pos_ = 0;
+  double phase_ = 0.0;
 };
 
 // Clean stereo Schroeder/Freeverb-inspired reverb for live microphone effects.

@@ -4,10 +4,12 @@
 #include "formats.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace studio::audio {
@@ -33,7 +35,26 @@ enum class EndpointState {
   Error = 5
 };
 
+enum class CalibrationState {
+  Idle = 0,
+  Capturing = 1,
+  Measured = 2,
+  Failed = 3,
+  Cancelled = 4
+};
+
 const char* endpoint_state_name(EndpointState s);
+const char* calibration_state_name(CalibrationState s);
+
+struct CalibrationStatus {
+  CalibrationState state = CalibrationState::Idle;
+  std::string target_endpoint_id;
+  std::string mic_device_id;
+  bool valid = false;
+  double delay_ms = 0.0;
+  double peak_correlation = 0.0;
+  std::string message;
+};
 
 struct OutputEndpointConfig {
   std::string id;
@@ -141,18 +162,20 @@ bool decode_audio_file(const std::string& path,
 // so multi-speaker phase alignment can be verified without external audio apps.
 std::vector<float> generate_sync_test_chime(uint32_t sample_rate);
 
-// Core portable AudioEngine: owns transport timeline, multi-speaker resamplers,
-// clock trackers, PI sync controllers, microphone FX/pitch, and diagnostics.
+// Core portable AudioEngine: owns transport timeline, per-endpoint isolated resamplers,
+// clock trackers, PI sync controllers, microphone FX/pitch, async WAV writer, and
+// acoustic mic calibration.
 class AudioEngine {
  public:
   AudioEngine();
   ~AudioEngine();
 
-  // Mode & pause
+  // Mode, sample rate & pause (lock-free fast getters for audio threads)
   void set_mode(EngineMode mode);
   EngineMode mode() const;
   void set_paused(bool paused);
   bool is_paused() const;
+  uint32_t engine_sample_rate() const;
 
   // Endpoint configuration
   void set_primary_device(const std::string& id);
@@ -177,8 +200,18 @@ class AudioEngine {
   void trigger_sync_test_tone();
   void trigger_calibration_probe();
 
+  // Real microphone-based acoustic calibration workflow
+  bool start_calibration(const std::string& target_endpoint_id,
+                         const std::string& mic_device_id = "",
+                         std::string* err_out = nullptr);
+  void cancel_calibration();
+  CalibrationStatus get_calibration_status() const;
+  bool is_calibrating() const;
+  std::string active_calibration_mic_id() const;
+
   // Microphone & recording controls
   void set_mic_enabled(bool enabled);
+  bool is_mic_enabled() const;
   void set_mic_params(MicFxMode mode, float gain, float reverb_mix, float gate_thresh);
   bool start_recording(const std::string& wav_path, std::string* err_out = nullptr);
   void stop_recording();
@@ -196,7 +229,7 @@ class AudioEngine {
                            uint64_t qpc_ns);
 
   // Pulls `frames` of synchronized audio for a given output endpoint (in its native AudioFormat).
-  // Used by both WASAPI secondary/primary render threads and automated offline tests!
+  // Uses per-endpoint locking and preallocated scratch buffers (zero heap allocation in steady state).
   void update_endpoint_runtime(const std::string& id,
                                EndpointState state,
                                const AudioFormat& fmt,
@@ -214,9 +247,9 @@ class AudioEngine {
                            const AudioFormat& out_fmt,
                            bool* out_is_silent);
 
-  // Generates `frames` from the authoritative Studio Transport clock (at `sample_rate_`),
-  // mixes mic/test-tone if active, feeds FFT & recording, and distributes to all enabled
-  // endpoint resamplers. Called by the engine master clock / render loop.
+  // Generates `frames` from the authoritative Studio Transport clock (at `engine_sr_`),
+  // mixes mic/test-tone if active, feeds FFT & non-blocking recording ring, and distributes
+  // to all enabled endpoint resamplers.
   void step_studio_transport(size_t frames, uint64_t qpc_ns);
 
   // Live microphone input hook (mono float at engine sample_rate)
@@ -229,6 +262,11 @@ class AudioEngine {
 
  private:
   struct EndpointSlot {
+    static constexpr size_t kRenderScratchFrames = 16384;
+
+    EndpointSlot() : render_scratch(kRenderScratchFrames * 2, 0.0f) {}
+
+    mutable std::mutex mu;
     OutputEndpointConfig cfg;
     EndpointState state = EndpointState::Standby;
     AudioFormat format;
@@ -242,31 +280,49 @@ class AudioEngine {
     std::string last_error;
     bool primed = false;
     bool format_configured = false;
+    std::vector<float> render_scratch;  // preallocated; zero heap alloc during pull!
   };
 
-  EndpointSlot* find_or_create_slot_locked(const std::string& id);
-  void distribute_stereo_to_slots_locked(const float* stereo, size_t frames, uint32_t source_sr, bool is_silent);
+  std::shared_ptr<EndpointSlot> find_or_create_slot(const std::string& id);
+  std::shared_ptr<EndpointSlot> find_slot(const std::string& id) const;
+  std::vector<std::shared_ptr<EndpointSlot>> snapshot_slots() const;
+
+  void distribute_stereo_to_slots(const float* stereo, size_t frames, uint32_t source_sr, bool is_silent, const std::string& primary_id);
   void render_transport_mix_locked(float* out_stereo, size_t frames);
+  void write_recording_ring(const float* stereo, size_t frames);
+  void rec_writer_loop();
 
-  mutable std::mutex mu_;
-  EngineMode mode_ = EngineMode::LoopbackMirror;
-  bool paused_ = false;
-  uint32_t engine_sr_ = 48000;
+  static constexpr size_t kScratchFrames = 16384;
+  static constexpr size_t kMicRingFrames = 8192;   // ~170ms @ 48kHz circular ring
+  static constexpr size_t kRecRingFrames = 65536;  // ~1.36s @ 48kHz background WAV ring
 
+  std::atomic<int> mode_atomic_{static_cast<int>(EngineMode::LoopbackMirror)};
+  std::atomic<bool> paused_atomic_{false};
+  std::atomic<uint32_t> engine_sr_atomic_{48000};
+  std::atomic<bool> calibrating_atomic_{false};
+  std::atomic<bool> mic_enabled_atomic_{false};
+  std::atomic<double> cpu_usage_atomic_{0.0};
+  std::atomic<uint64_t> total_capture_frames_atomic_{0};
+  std::atomic<uint64_t> engine_errors_atomic_{0};
+
+  // Primary loopback capture state
+  mutable std::mutex primary_mu_;
   std::string selected_primary_id_;
   std::string active_primary_id_;
   std::string active_primary_name_;
   AudioFormat primary_format_;
   AudioClockTracker primary_clock_;
   double primary_latency_ms_ = 0.0;
-  uint64_t total_capture_frames_ = 0;
-  uint64_t engine_errors_ = 0;
   std::string last_engine_error_;
-  double cpu_usage_pct_ = 0.0;
+  std::vector<float> loopback_scratch_;
 
-  std::vector<std::unique_ptr<EndpointSlot>> slots_;
+  // Endpoint table (brief lock only to refresh preallocated cache; per-slot mu protects each worker)
+  mutable std::mutex slots_mu_;
+  std::vector<std::shared_ptr<EndpointSlot>> slots_;
+  std::vector<std::shared_ptr<EndpointSlot>> dist_slots_cache_;
 
-  // Transport state (single authoritative timeline!)
+  // Studio Transport & overlay state (single authoritative timeline!)
+  mutable std::mutex transport_mu_;
   std::unique_ptr<DecodedTrack> track_;
   bool transport_playing_ = false;
   double transport_cursor_frames_ = 0.0;
@@ -276,24 +332,49 @@ class AudioEngine {
   float vocal_mix_level_ = 0.0f;
   float master_volume_ = 1.0f;
   bool master_muted_ = false;
-
-  // One-shot test chime / calibration overlay buffer
+  StereoPitchShifter pitch_shifter_;
+  std::vector<float> transport_mix_scratch_;
+  std::vector<float> transport_out_scratch_;
   std::vector<float> overlay_stereo_;
   size_t overlay_cursor_ = 0;
 
-  // Mic & recording
+  // Mic & pitch state (preallocated circular ring, zero erase(begin())!)
+  mutable std::mutex mic_mu_;
   bool mic_enabled_ = false;
   MicProcessor mic_proc_;
   YinPitchDetector pitch_detector_{48000, 2048};
   PitchEstimate last_pitch_;
-  std::vector<float> mic_ring_;  // processed stereo mic queue for mixing into output
+  std::vector<float> mic_ring_buf_;  // interleaved stereo circular ring (kMicRingFrames * 2)
+  size_t mic_ring_write_ = 0;
+  size_t mic_ring_read_ = 0;
+  std::vector<float> mic_proc_scratch_;
   std::vector<float> mic_pitch_buf_;
-  bool recording_active_ = false;
-  std::string recording_path_;
-  void* wav_writer_ = nullptr;  // drwav* opaque pointer
+  size_t mic_pitch_count_ = 0;
 
+  // Background WAV recorder (zero disk I/O inside audio thread!)
+  mutable std::mutex rec_mu_;
+  std::condition_variable rec_cv_;
+  bool recording_active_ = false;
+  bool rec_thread_stop_ = false;
+  std::string recording_path_;
+  void* wav_writer_ = nullptr;
+  std::vector<float> rec_ring_buf_;  // interleaved stereo circular ring (kRecRingFrames * 2)
+  size_t rec_ring_write_ = 0;
+  size_t rec_ring_read_ = 0;
+  std::thread rec_thread_;
+
+  // Acoustic mic calibration state
+  mutable std::mutex cal_mu_;
+  CalibrationStatus cal_status_;
+  std::vector<float> cal_probe_;
+  std::vector<float> cal_record_buf_;
+  uint32_t cal_sr_ = 48000;
+  size_t cal_target_samples_ = 0;
+  int64_t cal_started_ms_ = 0;
+
+  // FFT & spectrum analyzer
+  mutable std::mutex fft_mu_;
   FftAnalyzer fft_;
-  std::vector<float> scratch_stereo_;
 };
 
 }  // namespace studio::audio

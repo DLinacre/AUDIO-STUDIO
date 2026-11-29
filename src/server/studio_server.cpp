@@ -579,7 +579,16 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
       if (i > 0) os << ",";
       os << spec[i];
     }
-    os << "],\"lyrics\":{"
+    auto cal = engine_.get_calibration_status();
+    os << "],\"calibration\":{"
+       << "\"state\":\"" << studio::audio::calibration_state_name(cal.state) << "\","
+       << "\"target_endpoint_id\":\"" << studio::library::json_escape(cal.target_endpoint_id) << "\","
+       << "\"mic_device_id\":\"" << studio::library::json_escape(cal.mic_device_id) << "\","
+       << "\"valid\":" << (cal.valid ? "true" : "false") << ","
+       << "\"delay_ms\":" << cal.delay_ms << ","
+       << "\"peak_correlation\":" << cal.peak_correlation << ","
+       << "\"message\":\"" << studio::library::json_escape(cal.message) << "\""
+       << "},\"lyrics\":{"
        << "\"track_title\":\"" << studio::library::json_escape(lyr.track_title) << "\","
        << "\"track_artist\":\"" << studio::library::json_escape(lyr.track_artist) << "\","
        << "\"state\":\"" << studio::library::json_escape(lyr.lyrics_state) << "\","
@@ -726,9 +735,87 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     return json_resp(200, "{\"ok\":true}");
   }
 
+  if (req.method == "GET" && req.path == "/api/routing/calibrate/status") {
+    auto cal = engine_.get_calibration_status();
+    std::ostringstream os;
+    os << "{\"ok\":true,"
+       << "\"state\":\"" << studio::audio::calibration_state_name(cal.state) << "\","
+       << "\"target_endpoint_id\":\"" << studio::library::json_escape(cal.target_endpoint_id) << "\","
+       << "\"mic_device_id\":\"" << studio::library::json_escape(cal.mic_device_id) << "\","
+       << "\"valid\":" << (cal.valid ? "true" : "false") << ","
+       << "\"delay_ms\":" << cal.delay_ms << ","
+       << "\"peak_correlation\":" << cal.peak_correlation << ","
+       << "\"message\":\"" << studio::library::json_escape(cal.message) << "\"}";
+    return json_resp(200, os.str());
+  }
+
   if (req.method == "POST" && req.path == "/api/routing/calibrate") {
-    engine_.trigger_calibration_probe();
-    return json_resp(200, "{\"ok\":true,\"note\":\"Calibration probe emitted; measure via acoustic mic or apply measured offset.\"}");
+    std::string action = body_json.get_str("action");
+    if (action.empty()) action = "start";
+    if (action == "cancel") {
+      engine_.cancel_calibration();
+      return json_resp(200, "{\"ok\":true,\"state\":\"cancelled\",\"note\":\"Acoustic calibration cancelled.\"}");
+    }
+    if (action == "apply") {
+      auto cal = engine_.get_calibration_status();
+      if (!cal.valid || cal.state != studio::audio::CalibrationState::Measured) {
+        return json_error(400, "No valid acoustic calibration measurement is available to apply.");
+      }
+      std::string ep_id = body_json.get_str("endpoint_id");
+      if (ep_id.empty()) ep_id = cal.target_endpoint_id;
+      auto existing = engine_.get_endpoint_configs();
+      bool found = false;
+      studio::audio::OutputEndpointConfig cfg;
+      for (const auto& e : existing) {
+        if (e.id == ep_id) { cfg = e; found = true; break; }
+      }
+      if (!found) return json_error(404, "Target calibration endpoint not found.");
+      cfg.user_offset_ms = std::clamp(cal.delay_ms, -500.0, 500.0);
+      engine_.upsert_endpoint_config(cfg);
+      auto s = library_.get_settings();
+      bool sfound = false;
+      for (auto& sep : s.endpoints) {
+        if (sep.id == ep_id) {
+          sep.user_offset_ms = cfg.user_offset_ms;
+          sfound = true;
+          break;
+        }
+      }
+      if (!sfound) {
+        studio::library::EndpointSavedConfig sep;
+        sep.id = cfg.id; sep.name = cfg.name; sep.enabled = cfg.enabled;
+        sep.is_bluetooth = cfg.is_bluetooth;
+        sep.bluetooth_latency_ms = cfg.bluetooth_latency_ms;
+        sep.user_offset_ms = cfg.user_offset_ms;
+        sep.volume = cfg.dsp.volume; sep.muted = cfg.dsp.muted;
+        sep.bypass = cfg.dsp.bypass;
+        sep.clarity_preset = static_cast<int>(cfg.dsp.clarity);
+        sep.channel_mode = static_cast<int>(cfg.dsp.channel_mode);
+        s.endpoints.push_back(std::move(sep));
+      }
+      library_.update_settings(s);
+      if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
+      std::ostringstream os;
+      os << "{\"ok\":true,\"applied_endpoint_id\":\"" << studio::library::json_escape(ep_id)
+         << "\",\"applied_offset_ms\":" << cfg.user_offset_ms << "}";
+      return json_resp(200, os.str());
+    }
+
+    // Default: start real mic acoustic calibration
+    std::string target_id = body_json.get_str("target_endpoint_id");
+    if (target_id.empty()) {
+      auto existing = engine_.get_endpoint_configs();
+      for (const auto& e : existing) {
+        if (e.enabled && !e.is_primary) { target_id = e.id; break; }
+      }
+      if (target_id.empty() && !existing.empty()) target_id = existing.front().id;
+    }
+    std::string mic_id = body_json.get_str("mic_device_id");
+    std::string err;
+    if (!engine_.start_calibration(target_id, mic_id, &err)) {
+      return json_error(400, err.empty() ? "Could not start calibration." : err);
+    }
+    return json_resp(200, "{\"ok\":true,\"state\":\"capturing\",\"note\":\"Acoustic chirp emitted; listening on selected microphone...\"}");
   }
 
   // 4. Transport Load & Control (Single Authoritative Clock)

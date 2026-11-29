@@ -293,6 +293,29 @@ void test_server_security_and_api(const std::string& tmp_dir) {
     CHECK(ir.status == 200);
     CHECK(ir.content_type == "image/jpeg");
   }
+  // 11. Acoustic calibration API (idle, reject premature apply, start + cancel)
+  {
+    studio::server::HttpRequest st_req{"GET", "/api/routing/calibrate/status", "", {{"host", host}, {"x-studio-token", srv.token()}}, ""};
+    auto sr = srv.handle_http_request(st_req);
+    CHECK(sr.status == 200);
+    CHECK(sr.body.find("\"state\":\"idle\"") != std::string::npos);
+
+    studio::server::HttpRequest bad_apply{"POST", "/api/routing/calibrate", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                          "{\"action\":\"apply\",\"endpoint_id\":\"bt-1\"}"};
+    CHECK(srv.handle_http_request(bad_apply).status == 400);
+
+    studio::server::HttpRequest start_req{"POST", "/api/routing/calibrate", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                          "{\"action\":\"start\",\"target_endpoint_id\":\"bt-1\"}"};
+    auto str = srv.handle_http_request(start_req);
+    CHECK(str.status == 200);
+    CHECK(str.body.find("\"state\":\"capturing\"") != std::string::npos);
+
+    studio::server::HttpRequest can_req{"POST", "/api/routing/calibrate", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                        "{\"action\":\"cancel\"}"};
+    auto cr = srv.handle_http_request(can_req);
+    CHECK(cr.status == 200);
+    CHECK(cr.body.find("\"state\":\"cancelled\"") != std::string::npos);
+  }
 
   srv.stop();
 }

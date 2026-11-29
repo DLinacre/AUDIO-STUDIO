@@ -3,10 +3,12 @@
 #include "../src/audio/formats.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <thread>
 #include <vector>
 
 #define CHECK_OR_DIE(cond)                                                  \
@@ -481,9 +483,200 @@ void test_bluetooth_hotplug_discovery_and_safeguards() {
   assert(silent == true);
 }
 
+std::vector<float> make_sine_stereo(uint32_t sr, double seconds, double freq_hz) {
+  size_t frames = static_cast<size_t>(sr * seconds);
+  std::vector<float> out(frames * 2, 0.0f);
+  for (size_t i = 0; i < frames; ++i) {
+    float v = static_cast<float>(0.5 * std::sin(2.0 * kPi * freq_hz * (static_cast<double>(i) / sr)));
+    out[i * 2] = out[i * 2 + 1] = v;
+  }
+  return out;
+}
+
+void test_multithread_realtime_mixed_rates_and_recording() {
+  std::printf("[TEST] Multi-threaded concurrent 44.1/48/96 kHz render + transport + async WAV recording...\n");
+  AudioEngine engine;
+  engine.set_mode(EngineMode::StudioTransport);
+
+  const char* track_wav = "/tmp/studio_mt_track.wav";
+  const char* rec_wav = "/tmp/studio_mt_rec.wav";
+  write_test_wav_pcm16(track_wav, 48000, make_sine_stereo(48000, 3.0, 440.0));
+  assert(engine.load_track("mt1", "Stress Track", track_wav));
+  engine.transport_play();
+  assert(engine.start_recording(rec_wav));
+
+  struct EpSpec { const char* id; uint32_t sr; };
+  const EpSpec eps[3] = {{"ep44", 44100}, {"ep48", 48000}, {"ep96", 96000}};
+  for (const auto& e : eps) {
+    OutputEndpointConfig cfg;
+    cfg.id = e.id;
+    cfg.name = e.id;
+    cfg.enabled = true;
+    cfg.is_connected = true;
+    engine.upsert_endpoint_config(cfg);
+    AudioFormat f;
+    f.sample_rate = e.sr;
+    f.channels = 2;
+    f.format = SampleFormat::Float32;
+    engine.update_endpoint_runtime(e.id, EndpointState::Active, f, 10.0, 0, e.sr, 1000000, 5.0);
+  }
+
+  std::atomic<bool> stop_workers{false};
+  std::vector<std::thread> workers;
+  for (const auto& e : eps) {
+    workers.emplace_back([&, e]() {
+      AudioFormat f;
+      f.sample_rate = e.sr;
+      f.channels = 2;
+      f.format = SampleFormat::Float32;
+      size_t pull_frames = e.sr / 100;
+      std::vector<float> out(pull_frames * 2, 0.0f);
+      uint64_t tick = 1;
+      while (!stop_workers.load()) {
+        bool silent = false;
+        engine.update_endpoint_runtime(e.id, EndpointState::Active, f, 10.0,
+                                       tick * pull_frames, e.sr, tick * 10000000ULL, 5.0);
+        engine.pull_endpoint_audio(e.id, pull_frames, 0.01,
+                                   reinterpret_cast<uint8_t*>(out.data()), f, &silent);
+        ++tick;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    });
+  }
+
+  for (int i = 0; i < 60; ++i) {
+    engine.step_studio_transport(480, static_cast<uint64_t>(i + 1) * 10000000ULL);
+    if ((i % 10) == 0) (void)engine.get_diagnostics();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  stop_workers.store(true);
+  for (auto& w : workers) w.join();
+  engine.stop_recording();
+
+  auto diag = engine.get_diagnostics();
+  assert(diag.endpoints.size() == 3);
+  std::vector<float> rec_decoded;
+  assert(decode_audio_file(rec_wav, 48000, rec_decoded));
+  assert(rec_decoded.size() >= 480 * 2);
+}
+
+void test_real_mic_calibration_workflow() {
+  std::printf("[TEST] Real mic acoustic calibration (success + silent failure + cancel)...\n");
+  AudioEngine engine;
+  assert(engine.start_calibration("spk-bt", "mic-1"));
+  assert(engine.is_calibrating());
+
+  const uint32_t sr = 48000;
+  std::vector<float> probe = AcousticCalibrator::generate_probe(sr, 0.35);
+  size_t lag = static_cast<size_t>(std::llround(0.084 * sr));  // +84.0 ms
+  std::vector<float> mic_input(static_cast<size_t>(sr * 1.2), 0.0f);
+  std::mt19937 rng(777);
+  std::normal_distribution<float> noise(0.0f, 0.02f);
+  for (float& s : mic_input) s = noise(rng);
+  for (size_t i = 0; i < probe.size(); ++i) mic_input[lag + i] += probe[i] * 0.8f;
+
+  // Feed in 480-sample chunks like real WASAPI mic capture
+  for (size_t off = 0; off < mic_input.size(); off += 480) {
+    size_t n = std::min<size_t>(480, mic_input.size() - off);
+    engine.push_mic_audio(mic_input.data() + off, n);
+  }
+
+  auto st = engine.get_calibration_status();
+  assert(!engine.is_calibrating());
+  assert(st.state == CalibrationState::Measured);
+  assert(st.valid);
+  assert(std::abs(st.delay_ms - 84.0) < 1.5);
+  assert(st.peak_correlation > 0.75);
+
+  // Now feed only random noise -> must fail honestly!
+  assert(engine.start_calibration("spk-bt", "mic-1"));
+  std::vector<float> silence_noise(static_cast<size_t>(sr * 1.2), 0.0f);
+  for (float& s : silence_noise) s = noise(rng);
+  for (size_t off = 0; off < silence_noise.size(); off += 480) {
+    size_t n = std::min<size_t>(480, silence_noise.size() - off);
+    engine.push_mic_audio(silence_noise.data() + off, n);
+  }
+  auto fail_st = engine.get_calibration_status();
+  assert(fail_st.state == CalibrationState::Failed);
+  assert(!fail_st.valid);
+
+  // Cancel test
+  assert(engine.start_calibration("spk-bt", "mic-1"));
+  engine.cancel_calibration();
+  assert(!engine.is_calibrating());
+  assert(engine.get_calibration_status().state == CalibrationState::Cancelled);
+}
+
+void test_independent_pitch_and_speed() {
+  std::printf("[TEST] Independent pitch shifting (duration invariant) & speed scaling...\n");
+  const uint32_t sr = 48000;
+  const char* sine_wav = "/tmp/studio_pitch_440.wav";
+  write_test_wav_pcm16(sine_wav, sr, make_sine_stereo(sr, 4.0, 440.0));
+
+  auto run_measure = [&](int semitones, double speed, double& out_pos_ms, float& out_hz) {
+    AudioEngine engine;
+    engine.set_mode(EngineMode::StudioTransport);
+    OutputEndpointConfig cfg;
+    cfg.id = "main";
+    cfg.enabled = true;
+    cfg.is_connected = true;
+    engine.upsert_endpoint_config(cfg);
+    AudioFormat fmt;
+    fmt.sample_rate = sr;
+    fmt.channels = 2;
+    fmt.format = SampleFormat::Float32;
+    engine.update_endpoint_runtime("main", EndpointState::Active, fmt, 0.0, 0, sr, 1000000, 0.0);
+
+    assert(engine.load_track("p1", "440Hz", sine_wav));
+    engine.set_pitch_semitones(semitones);
+    engine.set_playback_speed(speed);
+    engine.transport_play();
+
+    std::vector<float> mono_tail;
+    std::vector<float> pulled(480 * 2);
+    for (int i = 0; i < 100; ++i) {  // 1.0 second of output
+      engine.step_studio_transport(480, static_cast<uint64_t>(i + 1) * 10000000ULL);
+      bool silent = false;
+      engine.pull_endpoint_audio("main", 480, 0.01,
+                                 reinterpret_cast<uint8_t*>(pulled.data()), fmt, &silent);
+      if (i >= 85) {
+        for (size_t k = 0; k < 480; ++k) mono_tail.push_back(pulled[k * 2]);
+      }
+    }
+    out_pos_ms = engine.get_diagnostics().transport_pos_ms;
+    YinPitchDetector yin(sr, 2048);
+    auto est = yin.detect(mono_tail.data() + mono_tail.size() - 2048, 2048);
+    assert(est.voiced);
+    out_hz = est.frequency_hz;
+  };
+
+  double pos0 = 0, pos_up5 = 0, pos_dn4 = 0, pos_fast = 0;
+  float hz0 = 0, hz_up5 = 0, hz_dn4 = 0, hz_fast = 0;
+  run_measure(0, 1.0, pos0, hz0);
+  run_measure(5, 1.0, pos_up5, hz_up5);
+  run_measure(-4, 1.0, pos_dn4, hz_dn4);
+  run_measure(0, 1.25, pos_fast, hz_fast);
+
+  std::printf("  -> pitch=0: pos=%.1f ms, f=%.1f Hz | +5st: pos=%.1f ms, f=%.1f Hz | -4st: pos=%.1f ms, f=%.1f Hz | 1.25x: pos=%.1f ms, f=%.1f Hz\n",
+              pos0, hz0, pos_up5, hz_up5, pos_dn4, hz_dn4, pos_fast, hz_fast);
+
+  // Duration invariance: changing pitch MUST NOT change playback position/duration!
+  assert(std::abs(pos0 - 1000.0) < 1.0);
+  assert(std::abs(pos_up5 - 1000.0) < 1.0);
+  assert(std::abs(pos_dn4 - 1000.0) < 1.0);
+  assert(std::abs(pos_fast - 1250.0) < 1.0);
+
+  // Frequency verification: 440*2^(5/12)=587.33 Hz, 440*2^(-4/12)=349.23 Hz, 1.25x speed keeps ~440 Hz!
+  assert(std::abs(hz0 - 440.0f) < 6.0f);
+  assert(std::abs(hz_up5 - 587.33f) < 12.0f);
+  assert(std::abs(hz_dn4 - 349.23f) < 12.0f);
+  assert(std::abs(hz_fast - 440.0f) < 12.0f);
+}
+
 }  // namespace
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   test_format_conversions();
   test_natural_bypass_and_channel_modes();
   test_long_duration_clock_drift_and_mixed_rates();
@@ -491,6 +684,9 @@ int main() {
   test_studio_transport_karaoke_and_pitch();
   test_bluetooth_stall_recovery();
   test_bluetooth_hotplug_discovery_and_safeguards();
+  test_multithread_realtime_mixed_rates_and_recording();
+  test_real_mic_calibration_workflow();
+  test_independent_pitch_and_speed();
   std::printf("ALL AUDIO ENGINE TESTS PASSED!\n");
   return 0;
 }

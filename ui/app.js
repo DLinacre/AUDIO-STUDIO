@@ -113,6 +113,57 @@ function drawBars(canvasId, bins, barCountOverride = 0) {
   }
 }
 
+function updateCalibrationSelectors(endpoints, devices) {
+  const targetSel = document.getElementById("calTargetSelect");
+  const micSel = document.getElementById("calMicSelect");
+  if (targetSel) {
+    const prev = targetSel.value;
+    targetSel.textContent = "";
+    (endpoints || []).forEach(ep => {
+      const opt = document.createElement("option");
+      opt.value = ep.id;
+      opt.textContent = ep.name || ep.id;
+      targetSel.appendChild(opt);
+    });
+    if (prev && Array.from(targetSel.options).some(o => o.value === prev)) targetSel.value = prev;
+  }
+  if (micSel) {
+    const prevMic = micSel.value;
+    micSel.textContent = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Default Windows Microphone";
+    micSel.appendChild(defOpt);
+    (devices || []).filter(d => d.is_capture && d.is_active !== false).forEach(m => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.name || m.id;
+      micSel.appendChild(opt);
+    });
+    if (prevMic && Array.from(micSel.options).some(o => o.value === prevMic)) micSel.value = prevMic;
+  }
+}
+
+function renderCalibrationStatus(cal) {
+  const txt = document.getElementById("calStatusText");
+  const applyBtn = document.getElementById("calApplyBtn");
+  const cancelBtn = document.getElementById("calCancelBtn");
+  if (!txt || !cal) return;
+  if (cal.state === "capturing") {
+    txt.textContent = `Capturing acoustic chirp on microphone...`;
+  } else if (cal.state === "measured" && cal.valid) {
+    txt.textContent = `Measured: ${cal.delay_ms.toFixed(1)} ms (corr ${cal.peak_correlation.toFixed(2)}) — ready to apply`;
+  } else if (cal.state === "failed") {
+    txt.textContent = `Calibration failed: ${cal.message || "Signal not detected on microphone"}`;
+  } else if (cal.state === "cancelled") {
+    txt.textContent = `Calibration cancelled.`;
+  } else {
+    txt.textContent = cal.message || "Calibration: idle (requires active microphone near speaker)";
+  }
+  if (applyBtn) applyBtn.disabled = !(cal.state === "measured" && cal.valid);
+  if (cancelBtn) cancelBtn.disabled = (cal.state !== "capturing");
+}
+
 function renderRailDevices(endpoints, devices) {
   const list = document.getElementById("railDevicesList");
   const btBanner = document.getElementById("discoveredBtBanner");
@@ -386,6 +437,9 @@ async function refreshState() {
     document.getElementById("npMicHz").textContent = `${s.mic_pitch_hz.toFixed(1)} Hz`;
     document.getElementById("npMicStateBadge").textContent = s.mic_enabled ? "Mic Live" : "Mic Off";
 
+    updateCalibrationSelectors(s.endpoints, scannedDevices);
+    renderCalibrationStatus(s.calibration);
+
     // Right rail diagnostics summary
     document.getElementById("railDiagSr").textContent = `${s.sample_rate} Hz`;
     document.getElementById("railDiagEndpoints").textContent = `${activeEps.length} / ${s.endpoints.length}`;
@@ -585,8 +639,27 @@ document.getElementById("modeTransportBtn").addEventListener("click", () =>
   api("POST", "/api/routing/mode", { mode: "studio_transport" }).then(() => showToast("Switched to Studio Transport")));
 document.getElementById("syncToneBtn").addEventListener("click", () =>
   api("POST", "/api/routing/test-tone").then(() => showToast("Playing stereo sync test chime...")));
-document.getElementById("calibrateBtn").addEventListener("click", () =>
-  api("POST", "/api/routing/calibrate").then(r => showToast(r.note)));
+document.getElementById("calibrateBtn").addEventListener("click", () => {
+  const targetId = document.getElementById("calTargetSelect").value;
+  const micId = document.getElementById("calMicSelect").value;
+  api("POST", "/api/routing/calibrate", {
+    action: "start",
+    target_endpoint_id: targetId,
+    mic_device_id: micId
+  }).then(r => showToast(r.note || "Acoustic calibration started.")).catch(e => showToast(e.message, true));
+});
+document.getElementById("calCancelBtn").addEventListener("click", () =>
+  api("POST", "/api/routing/calibrate", { action: "cancel" }).then(r => showToast(r.note)));
+document.getElementById("calApplyBtn").addEventListener("click", () => {
+  const targetId = document.getElementById("calTargetSelect").value;
+  api("POST", "/api/routing/calibrate", {
+    action: "apply",
+    endpoint_id: targetId
+  }).then(r => {
+    showToast(`Applied measured offset: ${Number(r.applied_offset_ms).toFixed(1)} ms`);
+    refreshState();
+  }).catch(e => showToast(e.message, true));
+});
 
 // Desktop Lyrics controls
 document.getElementById("dlFontSlider").addEventListener("input", e =>
