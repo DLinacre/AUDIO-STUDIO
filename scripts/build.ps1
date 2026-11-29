@@ -18,9 +18,12 @@ $ResArgs = @()
 if ($RC -eq "windres") {
     & windres src\win\app.rc -O coff -o .build\win\app.res
     $ResArgs = @(".build\win\app.res")
+} elseif ($RC -eq "llvm-rc") {
+    & llvm-rc /fo .build\win\app.res src\win\app.rc
+    $ResArgs = @(".build\win\app.res")
 }
 
-& $CXX -std=c++17 -O2 -Wall -Wextra `
+& $CXX -std=c++17 -O2 -Wall -Wextra -Werror `
   src\audio\formats.cpp src\audio\dsp.cpp src\audio\engine.cpp src\audio\wasapi_backend.cpp `
   src\core\core.cc src\karaoke\vocal_processor.cpp src\library\library.cpp `
   src\copilot\copilot.cpp src\server\studio_server.cpp src\win\desktop_lyrics.cpp `
@@ -29,4 +32,41 @@ if ($RC -eq "windres") {
   -lole32 -luuid -lavrt -lwinmm -lwinhttp -lgdiplus -lgdi32 -luser32 -lws2_32 -ldwmapi -lshell32 -lsapi `
   -o dist\AudioStudio.exe
 
-Write-Host "Built dist\AudioStudio.exe successfully."
+$PkgDir = Join-Path $Root "dist\LIN4CRE-AudioStudio-win64"
+if (Test-Path $PkgDir) { Remove-Item -Recurse -Force $PkgDir }
+New-Item -ItemType Directory -Force -Path `
+    (Join-Path $PkgDir "ui"), `
+    (Join-Path $PkgDir "data"), `
+    (Join-Path $PkgDir "src\win"), `
+    (Join-Path $PkgDir "docs"), `
+    (Join-Path $PkgDir "scripts") | Out-Null
+
+Copy-Item "dist\AudioStudio.exe" -Destination $PkgDir
+Copy-Item "ui\*" -Destination (Join-Path $PkgDir "ui") -Recurse
+Copy-Item "data\catalog.json" -Destination (Join-Path $PkgDir "data")
+Copy-Item "src\win\smtc.ps1" -Destination (Join-Path $PkgDir "src\win")
+Copy-Item "scripts\verify_windows.ps1" -Destination (Join-Path $PkgDir "scripts")
+Copy-Item "docs\WINDOWS_VERIFICATION.md", "docs\ARCHITECTURE_AUDIO_SYNC.md" -Destination (Join-Path $PkgDir "docs")
+Copy-Item "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md", "VERSION" -Destination $PkgDir
+
+$LaunchBat = @"
+@echo off
+cd /d "%~dp0"
+start "" "%~dp0AudioStudio.exe"
+"@
+Set-Content -Path (Join-Path $PkgDir "Launch Audio Studio.bat") -Value $LaunchBat -Encoding ASCII
+
+$HashFiles = Get-ChildItem -Path $PkgDir -Recurse -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object FullName
+$HashLines = foreach ($f in $HashFiles) {
+    $rel = $f.FullName.Substring($PkgDir.Length + 1).Replace('\', '/')
+    $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$h  $rel"
+}
+Set-Content -Path (Join-Path $PkgDir "SHA256SUMS.txt") -Value $HashLines -Encoding ASCII
+
+$ZipPath = Join-Path $Root "dist\LIN4CRE-AudioStudio-win64.zip"
+if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+Compress-Archive -Path "$PkgDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
+
+Write-Host "Built standalone package: $PkgDir"
+Write-Host "Built archive: $ZipPath"
