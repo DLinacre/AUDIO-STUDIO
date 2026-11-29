@@ -3,12 +3,23 @@
 #include "../src/audio/formats.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
 #include <vector>
+
+#define CHECK_OR_DIE(cond)                                                  \
+  do {                                                                      \
+    if (!(cond)) {                                                          \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::abort();                                                         \
+    }                                                                       \
+  } while (0)
+#ifdef assert
+#undef assert
+#endif
+#define assert(cond) CHECK_OR_DIE(cond)
 
 using namespace studio::audio;
 

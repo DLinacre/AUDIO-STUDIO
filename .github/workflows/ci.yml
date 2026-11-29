@@ -9,10 +9,13 @@ on:
 
 jobs:
   test-and-build-win64:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Tune ASan mmap randomization on Ubuntu 24.04
+        run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
 
       - name: Set up Python & Zig cross-compiler
         uses: actions/setup-python@v5
@@ -24,7 +27,32 @@ jobs:
           python -m pip install --upgrade pip
           pip install ziglang==0.17.1 Pillow
 
-      - name: Run all ASan/UBSan test suites & cross-compile Windows x64
+      - name: Test 1 - Priority 1 Audio Engine (ASan + UBSan)
+        run: |
+          mkdir -p .build
+          g++ -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            src/audio/formats.cpp src/audio/dsp.cpp src/audio/engine.cpp \
+            tests/audio_engine_test.cpp -lpthread -o .build/audio_engine_test
+          .build/audio_engine_test
+
+      - name: Test 2 - Priority 2 Lyrics Core (ASan + UBSan)
+        run: |
+          mkdir -p .build
+          g++ -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            src/core/core.cc tests/core_test.cc -o .build/core_test
+          .build/core_test
+
+      - name: Test 3 - Priority 3 & 4 Integration & Security (ASan + UBSan)
+        run: |
+          mkdir -p .build
+          g++ -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            src/audio/formats.cpp src/audio/dsp.cpp src/audio/engine.cpp \
+            src/core/core.cc src/karaoke/vocal_processor.cpp src/library/library.cpp \
+            src/copilot/copilot.cpp src/server/studio_server.cpp \
+            tests/studio_integration_test.cpp -lpthread -o .build/studio_integration_test
+          .build/studio_integration_test
+
+      - name: Cross-Compile & Package Windows x64 (AudioStudio.exe)
         env:
           PYTHON_BIN: python
         run: bash scripts/build.sh
