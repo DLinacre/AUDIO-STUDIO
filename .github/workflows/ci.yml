@@ -102,7 +102,7 @@ jobs:
             Write-Host "=== Structured Probe Summary (exit=$($p.ExitCode)) ==="
             $json.probes.PSObject.Properties | ForEach-Object { Write-Host ("  {0,-32} : {1}" -f $_.Name, $_.Value) }
             if ($p.ExitCode -ne 0) {
-              throw "AudioStudio.exe --verify-windows exited with failure code $($p.ExitCode)"
+              throw "AudioStudio.exe --verify-windows exited with failure code $($p.ExitCode) | json=$($rawJson -replace '\r?\n',' ')"
             }
             if ($json.probes.localhost_http_server -ne "PASS") {
               throw "localhost_http_server probe did not PASS: $($json.probes.localhost_http_server)"
@@ -111,11 +111,11 @@ jobs:
               throw "wasapi_enumeration_com probe did not PASS: $($json.probes.wasapi_enumeration_com)"
             }
             if ($json.counts.engine_errors -ne 0) {
-              throw "Engine reported $($json.counts.engine_errors) errors during Windows probe"
+              throw "Engine reported $($json.counts.engine_errors) errors during Windows probe | json=$($rawJson -replace '\r?\n',' ')"
             }
             foreach ($prop in $json.probes.PSObject.Properties) {
               if ($prop.Value -eq "FAIL") {
-                throw "Probe $($prop.Name) reported FAIL"
+                throw "Probe $($prop.Name) reported FAIL | json=$($rawJson -replace '\r?\n',' ')"
               }
             }
           } catch {

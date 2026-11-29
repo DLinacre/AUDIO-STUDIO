@@ -589,7 +589,9 @@ struct WasapiBackend::Impl {
         hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, primary_dev.put());
       }
       if (!primary_dev) {
-        engine.record_engine_error("No active Windows default render endpoint found");
+        if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+          engine.record_engine_error(format_hresult("GetDefaultAudioEndpoint", hr));
+        }
         Sleep(600);
         continue;
       }
