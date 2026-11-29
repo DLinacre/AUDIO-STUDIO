@@ -28,7 +28,16 @@ All of the following tests were compiled with `-Wall -Wextra -Werror -fsanitize=
 
 ## 2. Local Windows Hardware Tests (UNVERIFIED on Linux — Run Locally on Windows 10/11)
 
-Because this build sandbox runs Linux without physical Windows audio hardware, Windows Desktop Window Manager, or Windows SMTC sessions, the following tests **must** be executed locally on a Windows 10/11 PC before tagging a final public release:
+Because this build sandbox runs Linux without physical Windows audio hardware, Windows Desktop Window Manager, or Windows SMTC sessions, the following tests **must** be executed locally on a Windows 10/11 PC before tagging a final public release.
+
+### Quick Automated Hardware Probe on Windows 10/11
+Extract `LIN4CRE-AudioStudio-win64.zip` (or run from repo root after `scripts\build.ps1`) and run:
+```powershell
+.\scripts\verify_windows.ps1 -WithChime -Interactive
+```
+This runs `AudioStudio.exe --verify-windows --with-chime`, verifies real WASAPI render/capture enumeration, `127.0.0.1` server binding, `Progman`/`WorkerW` wallpaper status, Windows SAPI / local Ollama discovery, plays a sync test chime, and records your W1–W7 results into `windows_verification_report.txt`.
+
+### Detailed Hardware Test Matrix
 
 | # | Test Case | Exact Steps on Windows 10/11 | Expected Result |
 |---|-----------|-----------------------------|-----------------|

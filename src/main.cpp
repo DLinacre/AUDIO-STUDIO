@@ -9,7 +9,9 @@
 #include <chrono>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -179,14 +181,29 @@ int main(int argc, char** argv) {
 #endif
 
   bool headless = false;
+  bool verify_windows = false;
+  bool with_chime = false;
+  std::string report_path;
   uint16_t preferred_port = 0;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--headless") headless = true;
+    else if (a == "--verify-windows") { verify_windows = true; headless = true; }
+    else if (a == "--with-chime") with_chime = true;
+    else if (a == "--report" && i + 1 < argc) report_path = argv[++i];
     else if (a == "--port" && i + 1 < argc) {
       preferred_port = static_cast<uint16_t>(std::atoi(argv[++i]));
     }
   }
+
+#ifdef _WIN32
+  if (headless || verify_windows) {
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+      std::freopen("CONOUT$", "w", stdout);
+      std::freopen("CONOUT$", "w", stderr);
+    }
+  }
+#endif
 
   std::string exe_dir = resolve_exe_dir(argc > 0 ? argv[0] : nullptr);
   std::string data_dir = default_data_dir();
@@ -276,6 +293,68 @@ int main(int argc, char** argv) {
   std::cout << "LIN4CRE Audio Studio running at " << server.authorized_ui_url() << std::endl;
 
 #ifdef _WIN32
+  if (verify_windows) {
+    // Allow WASAPI threads & DesktopLyrics Progman/WorkerW discovery 1.5s to settle
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    if (with_chime) {
+      engine.trigger_sync_test_tone();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+    }
+
+    auto diag = engine.get_diagnostics();
+    auto lyr = desktop.get_context();
+    auto ai = studio::copilot::probe_local_ai(library.get_settings());
+
+    int render_count = 0;
+    int capture_count = 0;
+    int bt_count = 0;
+    for (const auto& d : devs) {
+      if (d.is_capture) ++capture_count;
+      else ++render_count;
+      if (d.is_bluetooth) ++bt_count;
+    }
+
+    std::ostringstream rep;
+    rep << "LIN4CRE Audio Studio - Windows Hardware Verification Snapshot\n"
+        << "==============================================================\n"
+        << "Server URL: " << server.base_url() << " (127.0.0.1 authenticated)\n"
+        << "WASAPI Render Devices: " << render_count << " (Bluetooth: " << bt_count << ")\n"
+        << "WASAPI Capture Devices: " << capture_count << "\n"
+        << "Primary Device: " << (diag.primary_device_name.empty() ? "None" : diag.primary_device_name)
+        << " (" << diag.primary_format.sample_rate << " Hz, "
+        << studio::audio::sample_format_name(diag.primary_format.format) << ", "
+        << diag.primary_format.channels << " ch, drift=" << diag.primary_drift_ppm << " ppm)\n"
+        << "Engine Errors: " << diag.engine_errors;
+    if (!diag.last_engine_error.empty()) rep << " [" << diag.last_engine_error << "]";
+    rep << "\n";
+    for (const auto& ep : diag.endpoints) {
+      rep << "  - Endpoint [" << ep.name << "]: state=" << studio::audio::endpoint_state_name(ep.state)
+          << ", enabled=" << (ep.enabled ? "yes" : "no")
+          << ", bt=" << (ep.is_bluetooth ? "yes" : "no")
+          << ", sr=" << ep.format.sample_rate
+          << ", fmt=" << studio::audio::sample_format_name(ep.format.format)
+          << ", underruns=" << ep.underruns
+          << ", lat=" << ep.latency.endpoint_latency_ms << " ms\n";
+    }
+    rep << "Desktop Wallpaper Layer: " << lyr.desktop_phase << " (" << lyr.desktop_detail << ")\n"
+        << "Local AI Ollama (127.0.0.1:11434): " << (ai.ollama_reachable ? "reachable" : "not running") << "\n"
+        << "Windows SAPI Speech: " << (ai.speech_available ? "available" : "unavailable") << "\n";
+
+    std::cout << rep.str() << std::endl;
+    if (!report_path.empty()) {
+      std::ofstream rf(report_path, std::ios::binary | std::ios::trunc);
+      if (rf) rf << rep.str();
+    }
+
+    int exit_code = (render_count > 0 && server.port() > 0) ? 0 : 1;
+    server.stop();
+    desktop.stop();
+    wasapi.stop();
+    if (single_instance) CloseHandle(single_instance);
+    library.save();
+    return exit_code;
+  }
+
   if (!headless) {
     TrayState tray{};
     tray.engine = &engine;

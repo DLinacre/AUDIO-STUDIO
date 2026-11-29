@@ -47,17 +47,18 @@ PY
 
 PKG_DIR="dist/LIN4CRE-AudioStudio-win64"
 rm -rf "$PKG_DIR"
-mkdir -p "$PKG_DIR/ui" "$PKG_DIR/data" "$PKG_DIR/src/win" "$PKG_DIR/docs"
+mkdir -p "$PKG_DIR/ui" "$PKG_DIR/data" "$PKG_DIR/src/win" "$PKG_DIR/docs" "$PKG_DIR/scripts"
 cp dist/AudioStudio.exe "$PKG_DIR/"
 cp -r ui/* "$PKG_DIR/ui/"
 cp data/catalog.json "$PKG_DIR/data/"
 cp src/win/smtc.ps1 "$PKG_DIR/src/win/"
+cp scripts/verify_windows.ps1 "$PKG_DIR/scripts/"
 cp LICENSE THIRD_PARTY_LICENSES.md README.md VERSION "$PKG_DIR/"
 cp docs/WINDOWS_VERIFICATION.md "$PKG_DIR/docs/"
 
 (
   cd "$PKG_DIR"
-  sha256sum AudioStudio.exe ui/* data/catalog.json src/win/smtc.ps1 > SHA256SUMS.txt
+  sha256sum AudioStudio.exe ui/* data/catalog.json src/win/smtc.ps1 scripts/verify_windows.ps1 > SHA256SUMS.txt
 )
 
 "$PYTHON_BIN" - <<'PY'
