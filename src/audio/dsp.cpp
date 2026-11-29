@@ -475,6 +475,50 @@ std::vector<float> AcousticCalibrator::generate_probe(uint32_t sample_rate,
   return probe;
 }
 
+namespace {
+void fft_radix2(std::vector<double>& re, std::vector<double>& im, bool inverse) {
+  const size_t n = re.size();
+  for (size_t i = 1, j = 0; i < n; ++i) {
+    size_t bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      std::swap(re[i], re[j]);
+      std::swap(im[i], im[j]);
+    }
+  }
+  for (size_t len = 2; len <= n; len <<= 1) {
+    double ang = 2.0 * kPi / static_cast<double>(len) * (inverse ? 1.0 : -1.0);
+    double wlen_re = std::cos(ang);
+    double wlen_im = std::sin(ang);
+    for (size_t i = 0; i < n; i += len) {
+      double w_re = 1.0, w_im = 0.0;
+      const size_t half = len >> 1;
+      for (size_t j = 0; j < half; ++j) {
+        size_t u = i + j;
+        size_t v = u + half;
+        double t_re = re[v] * w_re - im[v] * w_im;
+        double t_im = re[v] * w_im + im[v] * w_re;
+        re[v] = re[u] - t_re;
+        im[v] = im[u] - t_im;
+        re[u] += t_re;
+        im[u] += t_im;
+        double next_w_re = w_re * wlen_re - w_im * wlen_im;
+        w_im = w_re * wlen_im + w_im * wlen_re;
+        w_re = next_w_re;
+      }
+    }
+  }
+  if (inverse) {
+    const double inv_n = 1.0 / static_cast<double>(n);
+    for (size_t i = 0; i < n; ++i) {
+      re[i] *= inv_n;
+      im[i] *= inv_n;
+    }
+  }
+}
+}  // namespace
+
 CalibrationResult AcousticCalibrator::measure_delay(const std::vector<float>& probe,
                                                     const std::vector<float>& recorded,
                                                     uint32_t sample_rate,
@@ -493,11 +537,15 @@ CalibrationResult AcousticCalibrator::measure_delay(const std::vector<float>& pr
     return res;
   }
 
+  double max_rec_amp = 0.0;
+  for (float s : recorded) max_rec_amp = std::max(max_rec_amp, static_cast<double>(std::abs(s)));
+  if (max_rec_amp < 1e-5) {
+    res.message = "Microphone captured silence (zero or near-zero signal).";
+    return res;
+  }
+
   size_t max_lag = std::min(recorded.size() - probe.size(),
                             static_cast<size_t>(sample_rate * max_delay_ms / 1000.0));
-
-  double best_corr = -1.0;
-  size_t best_lag = 0;
 
   // Prefix-sum of squared recorded signal for O(1) window energy normalization
   std::vector<double> rec_sq(recorded.size() + 1, 0.0);
@@ -507,14 +555,34 @@ CalibrationResult AcousticCalibrator::measure_delay(const std::vector<float>& pr
   }
 
   const size_t p_len = probe.size();
+  const size_t r_len = recorded.size();
+  // O(N log N) linear cross-correlation via FFT:
+  // Reversing probe gives convolution(recorded, rev(probe))[lag + p_len - 1] = sum_j probe[j] * recorded[lag + j].
+  size_t fft_n = 1;
+  while (fft_n < r_len + p_len) fft_n <<= 1;
+
+  std::vector<double> a_re(fft_n, 0.0), a_im(fft_n, 0.0);
+  std::vector<double> b_re(fft_n, 0.0), b_im(fft_n, 0.0);
+  for (size_t i = 0; i < r_len; ++i) a_re[i] = static_cast<double>(recorded[i]);
+  for (size_t j = 0; j < p_len; ++j) b_re[p_len - 1 - j] = static_cast<double>(probe[j]);
+
+  fft_radix2(a_re, a_im, false);
+  fft_radix2(b_re, b_im, false);
+  for (size_t i = 0; i < fft_n; ++i) {
+    double re = a_re[i] * b_re[i] - a_im[i] * b_im[i];
+    double im = a_re[i] * b_im[i] + a_im[i] * b_re[i];
+    a_re[i] = re;
+    a_im[i] = im;
+  }
+  fft_radix2(a_re, a_im, true);
+
+  double best_corr = -1.0;
+  size_t best_lag = 0;
   for (size_t lag = 0; lag <= max_lag; ++lag) {
     double win_energy = rec_sq[lag + p_len] - rec_sq[lag];
     if (win_energy < 1e-9) continue;
 
-    double dot = 0.0;
-    for (size_t j = 0; j < p_len; ++j) {
-      dot += static_cast<double>(probe[j]) * static_cast<double>(recorded[lag + j]);
-    }
+    double dot = a_re[lag + p_len - 1];
     double ncc = dot / std::sqrt(probe_energy * win_energy);
     if (ncc > best_corr) {
       best_corr = ncc;
@@ -526,7 +594,7 @@ CalibrationResult AcousticCalibrator::measure_delay(const std::vector<float>& pr
   res.delay_ms = (static_cast<double>(best_lag) * 1000.0) / static_cast<double>(sample_rate);
   if (best_corr >= min_correlation) {
     res.valid = true;
-    res.message = "Acoustic delay measured via normalized cross-correlation.";
+    res.message = "Acoustic delay measured via FFT normalized cross-correlation.";
   } else {
     res.valid = false;
     res.message = "Correlation too weak; ensure microphone can hear speaker or calibrate manually.";

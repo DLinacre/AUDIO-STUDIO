@@ -37,22 +37,47 @@ enum class EndpointState {
 
 enum class CalibrationState {
   Idle = 0,
-  Capturing = 1,
-  Measured = 2,
-  Failed = 3,
-  Cancelled = 4
+  PreparingMic = 1,
+  Capturing = 2,
+  Processing = 3,
+  Measured = 4,
+  Failed = 5,
+  Cancelled = 6
+};
+
+enum class CalibrationPhase {
+  Idle = 0,
+  PreparingMic = 1,
+  MeasuringReference = 2,
+  MeasuringTarget = 3,
+  Processing = 4,
+  Completed = 5,
+  Failed = 6,
+  Cancelled = 7
 };
 
 const char* endpoint_state_name(EndpointState s);
 const char* calibration_state_name(CalibrationState s);
+const char* calibration_phase_name(CalibrationPhase p);
 
 struct CalibrationStatus {
   CalibrationState state = CalibrationState::Idle;
+  CalibrationPhase phase = CalibrationPhase::Idle;
+  std::string reference_endpoint_id;
   std::string target_endpoint_id;
   std::string mic_device_id;
+  bool mic_ready = false;
   bool valid = false;
-  double delay_ms = 0.0;
+  double delay_ms = 0.0;                 // signed: target_arrival_ms - reference_arrival_ms
+  double reference_arrival_ms = 0.0;
+  double target_arrival_ms = 0.0;
+  double reference_correlation = 0.0;
+  double target_correlation = 0.0;
   double peak_correlation = 0.0;
+  std::string recommended_delay_endpoint_id;
+  double recommended_delay_ms = 0.0;
+  bool applied = false;
+  bool can_undo = false;
   std::string message;
 };
 
@@ -66,7 +91,14 @@ struct OutputEndpointConfig {
   bool enabled = false;
   SpeakerDspConfig dsp;
   double bluetooth_latency_ms = 0.0;
+  std::string bt_latency_source = "none";
   double user_offset_ms = 0.0;
+  std::string bt_profile_label;
+  std::string container_id;
+  std::string aep_id;
+  bool measured_delay_valid = false;
+  double measured_relative_delay_ms = 0.0;
+  std::string measured_reference_id;
 };
 
 struct OutputEndpointDiagnostics {
@@ -88,6 +120,9 @@ struct OutputEndpointDiagnostics {
   uint64_t recovery_events = 0;
   double resampling_ratio = 1.0;
   LatencyBreakdown latency;
+  std::string bt_profile_label;
+  std::string container_id;
+  std::string aep_id;
   std::string last_error;
 };
 
@@ -123,6 +158,7 @@ struct EngineDiagnostics {
   // Mic & pitch
   bool mic_enabled = false;
   bool recording_active = false;
+  uint64_t recording_dropped_frames = 0;
   std::string recording_path;
   PitchEstimate mic_pitch;
 
@@ -200,14 +236,23 @@ class AudioEngine {
   void trigger_sync_test_tone();
   void trigger_calibration_probe();
 
-  // Real microphone-based acoustic calibration workflow
-  bool start_calibration(const std::string& target_endpoint_id,
+  // Real microphone-based Reference-vs-Target acoustic calibration workflow
+  bool start_calibration(const std::string& reference_endpoint_id,
+                         const std::string& target_endpoint_id,
                          const std::string& mic_device_id = "",
                          std::string* err_out = nullptr);
+  // Called by mic capture backend ONLY after the requested mic stream is opened & running.
+  void confirm_calibration_mic_ready(const std::string& actual_mic_id,
+                                     bool ok,
+                                     const std::string& err_msg = "");
+  bool apply_calibration(std::string* err_out = nullptr);
+  bool undo_calibration(std::string* err_out = nullptr);
   void cancel_calibration();
   CalibrationStatus get_calibration_status() const;
   bool is_calibrating() const;
   std::string active_calibration_mic_id() const;
+  std::string active_calibration_output_id() const;
+  bool is_calibration_output_active_for(const std::string& id) const;
 
   // Microphone & recording controls
   void set_mic_enabled(bool enabled);
@@ -245,15 +290,16 @@ class AudioEngine {
                            double dt_s,
                            uint8_t* out_raw,
                            const AudioFormat& out_fmt,
-                           bool* out_is_silent);
+                           bool* out_is_silent,
+                           uint64_t qpc_ns = 0);
 
   // Generates `frames` from the authoritative Studio Transport clock (at `engine_sr_`),
   // mixes mic/test-tone if active, feeds FFT & non-blocking recording ring, and distributes
   // to all enabled endpoint resamplers.
   void step_studio_transport(size_t frames, uint64_t qpc_ns);
 
-  // Live microphone input hook (mono float at engine sample_rate)
-  void push_mic_audio(const float* mono_samples, size_t frames);
+  // Live microphone input hook (mono float at engine sample_rate, optional QPC timestamp of sample 0)
+  void push_mic_audio(const float* mono_samples, size_t frames, uint64_t qpc_ns = 0);
 
   // Diagnostics snapshot (thread-safe copy)
   EngineDiagnostics get_diagnostics() const;
@@ -361,16 +407,48 @@ class AudioEngine {
   std::vector<float> rec_ring_buf_;  // interleaved stereo circular ring (kRecRingFrames * 2)
   size_t rec_ring_write_ = 0;
   size_t rec_ring_read_ = 0;
+  std::atomic<uint64_t> rec_dropped_frames_atomic_{0};
   std::thread rec_thread_;
 
-  // Acoustic mic calibration state
+  // Acoustic mic calibration state (all correlation runs on cal_worker_thread_, NEVER on audio thread!)
+  void cal_worker_loop();
+  void restore_calibration_routing_locked();
+  static constexpr size_t kMaxCalSamples = 48000 * 4;
+
+  struct CalUndoEntry {
+    std::string id;
+    double user_offset_ms = 0.0;
+    bool measured_delay_valid = false;
+    double measured_relative_delay_ms = 0.0;
+    std::string measured_reference_id;
+  };
+
   mutable std::mutex cal_mu_;
+  std::condition_variable cal_cv_;
   CalibrationStatus cal_status_;
+  std::string cal_isolated_endpoint_id_;
   std::vector<float> cal_probe_;
   std::vector<float> cal_record_buf_;
+  std::vector<float> cal_process_buf_;
+  size_t cal_probe_emit_cursor_ = 0;
+  bool cal_probe_emit_started_ = false;
+  uint64_t cal_emit_qpc_ns_ = 0;
+  bool cal_mic_qpc_set_ = false;
+  uint64_t cal_mic_first_qpc_ns_ = 0;
+  uint64_t cal_proc_emit_qpc_ns_ = 0;
+  uint64_t cal_proc_mic_qpc_ns_ = 0;
+  double cal_ref_sw_delay_ms_ = 0.0;
+  double cal_tgt_sw_delay_ms_ = 0.0;
   uint32_t cal_sr_ = 48000;
   size_t cal_target_samples_ = 0;
   int64_t cal_started_ms_ = 0;
+  int64_t cal_last_rx_ms_ = 0;
+  bool cal_worker_stop_ = false;
+  EngineMode cal_prev_mode_ = EngineMode::LoopbackMirror;
+  bool cal_prev_paused_ = false;
+  std::vector<OutputEndpointConfig> cal_prev_configs_;
+  std::vector<CalUndoEntry> cal_undo_entries_;
+  std::thread cal_worker_thread_;
 
   // FFT & spectrum analyzer
   mutable std::mutex fft_mu_;

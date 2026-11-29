@@ -102,6 +102,7 @@ CopilotResponse ask_copilot(const std::string& question,
 #ifdef _WIN32
 // Optional built-in Windows SAPI 5 spoken assistant (no internet required).
 bool speak_text_windows(const std::string& text, bool async = true);
+#endif
 
 // Optional offline whisper.cpp transcription for user-owned local audio files.
 // Output is explicitly marked unverified until reviewed and saved by the user.
@@ -110,6 +111,5 @@ bool transcribe_local_audio_whisper(const std::string& whisper_exe,
                                     const std::string& audio_wav_path,
                                     std::string& out_lrc,
                                     std::string& err_out);
-#endif
 
 }  // namespace studio::copilot

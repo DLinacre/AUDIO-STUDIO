@@ -330,8 +330,8 @@ DesktopTarget discover_desktop_parent() {
   DesktopTarget t;
   HWND progman = FindWindowW(L"Progman", nullptr);
   if (!progman) {
-    t.phase = "failed";
-    t.detail = "Progman window not found (Explorer shell may be inactive).";
+    t.phase = "unavailable";
+    t.detail = "Progman window not found (headless/non-interactive session or Explorer shell inactive).";
     return t;
   }
   // Trigger Windows 10/11 WorkerW behind icons

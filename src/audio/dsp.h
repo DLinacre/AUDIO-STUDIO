@@ -78,12 +78,17 @@ class AudioClockTracker {
   uint64_t sample_count_ = 0;
 };
 
-// Explicitly separates all four timing components required for honest calibration.
+// Explicitly separates all timing components required for honest calibration.
 struct LatencyBreakdown {
-  double clock_drift_ppm = 0.0;       // Measured hardware crystal mismatch (ppm)
-  double endpoint_latency_ms = 0.0;   // Fixed WASAPI hardware/stream pipeline latency
-  double bluetooth_latency_ms = 0.0;  // Calibrated or estimated wireless A2DP latency
-  double user_offset_ms = 0.0;        // Manual user fine-tuning (-500..+500 ms)
+  double clock_drift_ppm = 0.0;           // Measured hardware crystal mismatch (ppm)
+  double endpoint_latency_ms = 0.0;       // WASAPI IAudioClient::GetStreamLatency()
+  double hardware_latency_ms = -1.0;      // Live hardware queue padding/buffer ms (-1 if unknown)
+  double bluetooth_latency_ms = 0.0;      // User-entered or estimated wireless delay (0 until set)
+  std::string bt_latency_source = "none"; // "none", "user", "estimated", "measured"
+  double user_offset_ms = 0.0;            // Manual user fine-tuning (-500..+500 ms)
+  bool measured_delay_valid = false;      // True only when acoustically measured via ref/target
+  double measured_relative_delay_ms = 0.0;
+  std::string measured_reference_id;
 
   double total_pipeline_ms() const {
     return endpoint_latency_ms + bluetooth_latency_ms;

@@ -20,6 +20,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dbt.h>
 #include <shellapi.h>
 #endif
 
@@ -221,6 +222,7 @@ int main(int argc, char** argv) {
   std::string ui_dir = find_asset_path(exe_dir, "ui");
   std::string catalog_path = find_asset_path(exe_dir, "data/catalog.json");
   std::string smtc_path = find_asset_path(exe_dir, "src/win/smtc.ps1");
+  std::string bt_watcher_path = find_asset_path(exe_dir, "src/win/bt_watcher.ps1");
 
   studio::library::MusicLibrary library(data_dir, catalog_path);
   library.load();
@@ -240,7 +242,7 @@ int main(int argc, char** argv) {
   engine.set_master_volume(settings.master_volume, false);
 
 #ifdef _WIN32
-  studio::audio::WasapiBackend wasapi(engine);
+  studio::audio::WasapiBackend wasapi(engine, bt_watcher_path);
   auto devs = wasapi.enumerate_devices();
   std::string primary_id = settings.primary_device_id;
   if (primary_id.empty()) {
@@ -257,14 +259,19 @@ int main(int argc, char** argv) {
     cfg.enabled = d.is_active && (d.id == primary_id);
     cfg.is_bluetooth = d.is_bluetooth;
     cfg.is_hands_free = d.is_hands_free;
+    cfg.bt_profile_label = d.bt_profile_label;
+    cfg.container_id = d.container_id;
+    cfg.aep_id = d.aep_id;
     cfg.is_connected = d.is_active;
-    cfg.bluetooth_latency_ms = (d.is_bluetooth && !d.is_hands_free) ? 140.0 : 0.0;
+    cfg.bluetooth_latency_ms = 0.0;
+    cfg.bt_latency_source = "none";
     cfg.dsp.bypass = true;  // Natural sound default!
     cfg.dsp.clarity = studio::audio::ClarityPreset::Off;
     for (const auto& saved : settings.endpoints) {
       if (saved.id == d.id) {
         cfg.enabled = saved.enabled;
         cfg.bluetooth_latency_ms = saved.bluetooth_latency_ms;
+        cfg.bt_latency_source = (saved.bluetooth_latency_ms > 0.0) ? "user" : "none";
         cfg.user_offset_ms = saved.user_offset_ms;
         cfg.dsp.volume = saved.volume;
         cfg.dsp.muted = saved.muted;
@@ -302,11 +309,12 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
   bridge.refresh_audio_endpoints = [&wasapi]() { wasapi.refresh_devices_async(); };
   bridge.enumerate_devices = [&wasapi]() { return wasapi.enumerate_devices(); };
+  bridge.get_bluetooth_snapshot = [&wasapi]() { return wasapi.bluetooth_snapshot(); };
 #endif
 
   studio::server::StudioServer server(engine, library, ui_dir, bridge);
   if (!server.start(preferred_port)) {
-    std::cerr << "Failed to start local StudioServer on 127.0.0.1\n";
+    std::cerr << "Failed to start local StudioServer on 127.0.0.1: " << server.last_error() << "\n";
     return 1;
   }
 
@@ -314,31 +322,62 @@ int main(int argc, char** argv) {
 
 #ifdef _WIN32
   if (verify_windows) {
-    // Allow WASAPI threads & DesktopLyrics Progman/WorkerW discovery 1.5s to settle
+    // Allow WASAPI threads, DesktopLyrics Progman/WorkerW, and bt_watcher initial enumeration to settle
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    for (int wait_i = 0; wait_i < 30; ++wait_i) {
+      if (wasapi.bluetooth_snapshot().initial_enumeration_complete) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
     if (with_chime) {
       engine.trigger_sync_test_tone();
       std::this_thread::sleep_for(std::chrono::milliseconds(1800));
     }
 
     auto diag = engine.get_diagnostics();
+    auto bt_snap = wasapi.bluetooth_snapshot();
+    bool wasapi_com_ok = wasapi.enumeration_ok();
     auto lyr = desktop.get_context();
     auto ai = studio::copilot::probe_local_ai(library.get_settings());
 
-    int render_count = 0;
-    int capture_count = 0;
-    int bt_count = 0;
+    int active_render_count = 0;
+    int inactive_render_count = 0;
+    int active_capture_count = 0;
+    int active_bt_render_count = 0;
     for (const auto& d : devs) {
-      if (d.is_capture) ++capture_count;
-      else ++render_count;
-      if (d.is_bluetooth) ++bt_count;
+      if (d.is_capture) {
+        if (d.is_active) ++active_capture_count;
+      } else {
+        if (d.is_active) {
+          ++active_render_count;
+          if (d.is_bluetooth) ++active_bt_render_count;
+        } else {
+          ++inactive_render_count;
+        }
+      }
+    }
+
+    int bt_connected_count = 0;
+    int bt_paired_disconnected_count = 0;
+    for (const auto& p : bt_snap.peripherals) {
+      if (p.kind == studio::audio::BluetoothDeviceKind::NonAudioPeripheral) continue;
+      if (p.link_state == studio::audio::BluetoothLinkState::Connected) ++bt_connected_count;
+      else if (p.link_state == studio::audio::BluetoothLinkState::PairedDisconnected) ++bt_paired_disconnected_count;
     }
 
     const char* server_st = (server.port() > 0) ? "PASS" : "FAIL";
-    const char* enum_st = (render_count > 0) ? "PASS" : "FAIL";
-    const char* cap_enum_st = (capture_count > 0) ? "PASS" : "UNAVAILABLE";
+    const char* wasapi_com_st = wasapi_com_ok ? "PASS" : "FAIL";
+    const char* enum_st = !wasapi_com_ok ? "FAIL" : (active_render_count > 0 ? "PASS" : "UNAVAILABLE");
+    const char* cap_enum_st = !wasapi_com_ok ? "FAIL" : (active_capture_count > 0 ? "PASS" : "UNAVAILABLE");
+    const char* bt_radio_st = (bt_snap.adapter_state == studio::audio::BluetoothAdapterState::Enabled)
+                                ? "PASS"
+                                : "UNAVAILABLE";
+    const char* bt_watcher_st = bt_snap.watcher_running
+                                  ? "PASS"
+                                  : (bt_watcher_path.empty() ? "UNAVAILABLE" : "FAIL");
     const char* desktop_st = (lyr.desktop_phase == "attached") ? "PASS"
-                           : (lyr.desktop_phase == "unavailable" ? "UNAVAILABLE" : "FAIL");
+                           : ((lyr.desktop_phase == "unavailable" || lyr.desktop_phase == "failed")
+                                  ? "UNAVAILABLE"
+                                  : "FAIL");
     const char* ollama_st = ai.ollama_reachable ? "PASS" : "UNAVAILABLE";
     const char* llama_st = ai.llama_cpp_reachable ? "PASS" : "UNAVAILABLE";
     const char* sapi_st = ai.speech_available ? "PASS" : "UNAVAILABLE";
@@ -347,13 +386,22 @@ int main(int argc, char** argv) {
     rep << "LIN4CRE Audio Studio - Windows Hardware Probe Snapshot\n"
         << "=======================================================\n"
         << "[Automated Probes - NOT a substitute for audible human/acoustic W1-W7 tests]\n"
-        << "  localhost_http_server     : " << server_st << " (" << server.base_url() << ")\n"
-        << "  wasapi_render_enumeration : " << enum_st << " (" << render_count << " render, " << bt_count << " Bluetooth)\n"
-        << "  wasapi_capture_enumeration: " << cap_enum_st << " (" << capture_count << " microphones)\n"
-        << "  desktop_wallpaper_workerw : " << desktop_st << " (" << lyr.desktop_phase << ": " << lyr.desktop_detail << ")\n"
-        << "  local_ollama_probe        : " << ollama_st << " (" << ai.ollama_endpoint << ")\n"
-        << "  local_llama_cpp_probe     : " << llama_st << " (" << ai.llama_cpp_endpoint << ")\n"
-        << "  windows_sapi_probe        : " << sapi_st << "\n"
+        << "  localhost_http_server       : " << server_st << " (" << server.base_url() << ")\n"
+        << "  wasapi_enumeration_com      : " << wasapi_com_st << "\n"
+        << "  wasapi_render_availability  : " << enum_st << " (" << active_render_count
+        << " active render, " << inactive_render_count << " inactive render, "
+        << active_bt_render_count << " active Bluetooth)\n"
+        << "  wasapi_capture_availability : " << cap_enum_st << " (" << active_capture_count << " active microphones)\n"
+        << "  bluetooth_radio_availability: " << bt_radio_st << " ("
+        << studio::audio::adapter_state_name(bt_snap.adapter_state) << "; "
+        << bt_connected_count << " connected, " << bt_paired_disconnected_count << " paired-disconnected audio AEP)\n"
+        << "  bt_watcher_service          : " << bt_watcher_st << " (running="
+        << (bt_snap.watcher_running ? "true" : "false") << ", initial_enum_complete="
+        << (bt_snap.initial_enumeration_complete ? "true" : "false") << ")\n"
+        << "  desktop_wallpaper_workerw   : " << desktop_st << " (" << lyr.desktop_phase << ": " << lyr.desktop_detail << ")\n"
+        << "  local_ollama_probe          : " << ollama_st << " (" << ai.ollama_endpoint << ")\n"
+        << "  local_llama_cpp_probe       : " << llama_st << " (" << ai.llama_cpp_endpoint << ")\n"
+        << "  windows_sapi_probe          : " << sapi_st << "\n"
         << "[Audio & Interactive Checks W1-W7]\n"
         << "  W1_multi_speaker_sync     : NOT TESTED (requires physical listening/mic test)\n"
         << "  W2_mixed_sample_rates     : NOT TESTED\n"
@@ -382,14 +430,29 @@ int main(int argc, char** argv) {
     std::ostringstream jrep;
     jrep << "{\n"
          << "  \"tool\": \"AudioStudio --verify-windows\",\n"
-         << "  \"note\": \"Device enumeration and server startup do NOT verify audible audio output or manual W1-W7 acceptance.\",\n"
+         << "  \"note\": \"Device enumeration and server startup do NOT verify audible audio output or manual W1-W7 acceptance. Missing runner hardware is reported as UNAVAILABLE, not PASS.\",\n"
          << "  \"chime_triggered\": " << (with_chime ? "true" : "false") << ",\n"
-         << "  \"counts\": {\"render\": " << render_count << ", \"capture\": " << capture_count
-         << ", \"bluetooth\": " << bt_count << ", \"engine_errors\": " << diag.engine_errors << "},\n"
+         << "  \"counts\": {\n"
+         << "    \"active_render\": " << active_render_count << ",\n"
+         << "    \"inactive_render\": " << inactive_render_count << ",\n"
+         << "    \"active_capture\": " << active_capture_count << ",\n"
+         << "    \"active_bluetooth_render\": " << active_bt_render_count << ",\n"
+         << "    \"bt_connected_peripherals\": " << bt_connected_count << ",\n"
+         << "    \"bt_paired_disconnected_peripherals\": " << bt_paired_disconnected_count << ",\n"
+         << "    \"engine_errors\": " << diag.engine_errors << "\n"
+         << "  },\n"
+         << "  \"bluetooth\": {\n"
+         << "    \"adapter_state\": \"" << studio::audio::adapter_state_name(bt_snap.adapter_state) << "\",\n"
+         << "    \"watcher_running\": " << (bt_snap.watcher_running ? "true" : "false") << ",\n"
+         << "    \"initial_enumeration_complete\": " << (bt_snap.initial_enumeration_complete ? "true" : "false") << "\n"
+         << "  },\n"
          << "  \"probes\": {\n"
          << "    \"localhost_http_server\": \"" << server_st << "\",\n"
-         << "    \"wasapi_render_enumeration\": \"" << enum_st << "\",\n"
-         << "    \"wasapi_capture_enumeration\": \"" << cap_enum_st << "\",\n"
+         << "    \"wasapi_enumeration_com\": \"" << wasapi_com_st << "\",\n"
+         << "    \"wasapi_render_availability\": \"" << enum_st << "\",\n"
+         << "    \"wasapi_capture_availability\": \"" << cap_enum_st << "\",\n"
+         << "    \"bluetooth_radio_availability\": \"" << bt_radio_st << "\",\n"
+         << "    \"bt_watcher_service\": \"" << bt_watcher_st << "\",\n"
          << "    \"desktop_wallpaper_workerw\": \"" << desktop_st << "\",\n"
          << "    \"local_ollama_probe\": \"" << ollama_st << "\",\n"
          << "    \"local_llama_cpp_probe\": \"" << llama_st << "\",\n"
@@ -414,7 +477,7 @@ int main(int argc, char** argv) {
       if (jf) jf << jrep.str();
     }
 
-    int exit_code = (render_count > 0 && server.port() > 0) ? 0 : 1;
+    int exit_code = (server.port() > 0 && wasapi_com_ok && diag.engine_errors == 0) ? 0 : 1;
     server.stop();
     desktop.stop();
     wasapi.stop();
@@ -437,8 +500,13 @@ int main(int argc, char** argv) {
     wc.lpszClassName = L"LIN4CRE_AudioStudio_TrayHost";
     RegisterClassExW(&wc);
 
-    HWND tray_hwnd = CreateWindowExW(0, wc.lpszClassName, L"LIN4CRE Audio Studio",
-                                     0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    // Must be a hidden top-level window (NOT HWND_MESSAGE) so top-level broadcasts
+    // WM_DEVICECHANGE and WM_POWERBROADCAST deliver reliably on Windows 10/11!
+    HWND tray_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                     wc.lpszClassName, L"LIN4CRE Audio Studio",
+                                     WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+    HDEVNOTIFY dev_notify_audio = nullptr;
+    HDEVNOTIFY dev_notify_bth = nullptr;
     if (tray_hwnd) {
       SetWindowLongPtrW(tray_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&tray));
       tray.nid.cbSize = sizeof(tray.nid);
@@ -450,6 +518,16 @@ int main(int argc, char** argv) {
       if (!tray.nid.hIcon) tray.nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
       lstrcpynW(tray.nid.szTip, L"LIN4CRE Audio Studio", ARRAYSIZE(tray.nid.szTip));
       Shell_NotifyIconW(NIM_ADD, &tray.nid);
+
+      static const GUID kAudioIface = {0x6994ad04, 0x93ef, 0x11d0, {0xa3, 0xcc, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96}};
+      static const GUID kBthPortIface = {0x0850302a, 0xb344, 0x4fda, {0x9b, 0xe9, 0x90, 0x57, 0x6b, 0x8d, 0x46, 0xf0}};
+      DEV_BROADCAST_DEVICEINTERFACE_W dbi{};
+      dbi.dbcc_size = sizeof(dbi);
+      dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+      dbi.dbcc_classguid = kAudioIface;
+      dev_notify_audio = RegisterDeviceNotificationW(tray_hwnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
+      dbi.dbcc_classguid = kBthPortIface;
+      dev_notify_bth = RegisterDeviceNotificationW(tray_hwnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
     }
 
     launch_studio_window(server.authorized_ui_url());
@@ -460,6 +538,8 @@ int main(int argc, char** argv) {
       DispatchMessageW(&msg);
     }
 
+    if (dev_notify_audio) UnregisterDeviceNotification(dev_notify_audio);
+    if (dev_notify_bth) UnregisterDeviceNotification(dev_notify_bth);
     if (tray_hwnd) {
       Shell_NotifyIconW(NIM_DELETE, &tray.nid);
       DestroyWindow(tray_hwnd);

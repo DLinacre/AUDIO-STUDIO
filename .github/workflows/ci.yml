@@ -27,30 +27,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install ziglang==0.17.1 Pillow
 
-      - name: Test 1 - Priority 1 Audio Engine (ASan + UBSan)
-        run: |
-          mkdir -p .build
-          g++ -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-            src/audio/formats.cpp src/audio/dsp.cpp src/audio/engine.cpp \
-            tests/audio_engine_test.cpp -lpthread -o .build/audio_engine_test
-          .build/audio_engine_test
+      - name: Set up Node.js & run UI Smoke Test (jsdom)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      - name: Test 2 - Priority 2 Lyrics Core (ASan + UBSan)
+      - name: Verify UI syntax and run headless UI smoke test
         run: |
-          mkdir -p .build
-          g++ -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-            src/core/core.cc tests/core_test.cc -o .build/core_test
-          .build/core_test
+          npm install --no-save --prefix /tmp/ui_test_deps jsdom
+          node --check ui/app.js
+          node tests/ui_smoke_test.mjs
 
-      - name: Test 3 - Priority 3 & 4 Integration & Security (ASan + UBSan)
-        run: |
-          mkdir -p .build
-          g++ -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-            src/audio/formats.cpp src/audio/dsp.cpp src/audio/engine.cpp \
-            src/core/core.cc src/karaoke/vocal_processor.cpp src/library/library.cpp \
-            src/copilot/copilot.cpp src/server/studio_server.cpp src/win/desktop_lyrics.cpp \
-            tests/studio_integration_test.cpp -lpthread -o .build/studio_integration_test
-          .build/studio_integration_test
+      - name: Run All C++ Test Suites (ASan + UBSan)
+        run: bash scripts/test.sh
 
       - name: Cross-Compile & Package Windows x64 (AudioStudio.exe)
         env:
@@ -65,3 +54,71 @@ jobs:
             dist/AudioStudio.exe
             dist/LIN4CRE-AudioStudio-win64.zip
           if-no-files-found: error
+
+  native-windows-build-and-probe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 MinGW-w64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+
+      - name: Native Windows Build (-Wall -Wextra -Werror) & Package
+        shell: cmd
+        env:
+          CXX: g++
+        run: |
+          set PATH=C:\msys64\ucrt64\bin;%PATH%
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 > build_win.log 2>&1
+          set BUILD_RC=%ERRORLEVEL%
+          type build_win.log
+          if not "%BUILD_RC%"=="0" (
+            powershell -NoProfile -Command "$lines = (Get-Content build_win.log | Where-Object { $_ -match 'error:|warning:|undefined|failed|Exception' } | Select-Object -First 15) -join ' || '; if (-not $lines) { $lines = (Get-Content build_win.log -Tail 15) -join ' || ' }; Write-Host ('::error::' + $lines)"
+            exit %BUILD_RC%
+          )
+
+      - name: Run Native Windows Headless Runtime Probe (--verify-windows)
+        shell: pwsh
+        run: |
+          try {
+            if (-not (Test-Path "dist/AudioStudio.exe")) { throw "Missing dist/AudioStudio.exe" }
+            if (-not (Test-Path "dist/LIN4CRE-AudioStudio-win64.zip")) { throw "Missing package zip" }
+            $p = Start-Process -FilePath "dist/AudioStudio.exe" -ArgumentList @("--verify-windows", "--report", "dist/windows_probe_ci.txt") -Wait -PassThru -NoNewWindow
+            if (Test-Path "dist/windows_probe_ci.txt") { Get-Content "dist/windows_probe_ci.txt" }
+            if (-not (Test-Path "dist/windows_probe_ci.txt.json")) {
+              throw "AudioStudio.exe did not emit probe JSON (exit $($p.ExitCode))"
+            }
+            $rawJson = Get-Content "dist/windows_probe_ci.txt.json" -Raw
+            Write-Host $rawJson
+            $json = $rawJson | ConvertFrom-Json
+            Write-Host "=== Structured Probe Summary (exit=$($p.ExitCode)) ==="
+            $json.probes.PSObject.Properties | ForEach-Object { Write-Host ("  {0,-32} : {1}" -f $_.Name, $_.Value) }
+            if ($p.ExitCode -ne 0) {
+              throw "AudioStudio.exe --verify-windows exited with failure code $($p.ExitCode) | json=$($rawJson -replace '\r?\n',' ')"
+            }
+            if ($json.probes.localhost_http_server -ne "PASS") {
+              throw "localhost_http_server probe did not PASS: $($json.probes.localhost_http_server)"
+            }
+            if ($json.probes.wasapi_enumeration_com -ne "PASS") {
+              throw "wasapi_enumeration_com probe did not PASS: $($json.probes.wasapi_enumeration_com)"
+            }
+            if ($json.counts.engine_errors -ne 0) {
+              throw "Engine reported $($json.counts.engine_errors) errors during Windows probe | json=$($rawJson -replace '\r?\n',' ')"
+            }
+            foreach ($prop in $json.probes.PSObject.Properties) {
+              if ($prop.Value -eq "FAIL") {
+                throw "Probe $($prop.Name) reported FAIL | json=$($rawJson -replace '\r?\n',' ')"
+              }
+            }
+          } catch {
+            Write-Host "::error::$($_.Exception.Message)"
+            throw
+          }

@@ -3,7 +3,10 @@
 #include "../core/core.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 
 #ifdef _WIN32
@@ -759,27 +762,90 @@ bool transcribe_local_audio_whisper(const std::string& whisper_exe,
 
   std::string stdout_text;
   char buf[4096];
-  DWORD got = 0;
-  while (ReadFile(r_pipe, buf, sizeof(buf), &got, nullptr) && got > 0) {
-    stdout_text.append(buf, got);
-    if (stdout_text.size() > 512 * 1024) break;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+  bool timed_out = false;
+  while (true) {
+    DWORD avail = 0;
+    if (PeekNamedPipe(r_pipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+      DWORD to_read = std::min<DWORD>(avail, sizeof(buf));
+      DWORD got = 0;
+      if (ReadFile(r_pipe, buf, to_read, &got, nullptr) && got > 0) {
+        if (stdout_text.size() < 512 * 1024) {
+          size_t take = std::min<size_t>(got, 512 * 1024 - stdout_text.size());
+          stdout_text.append(buf, take);
+        }
+      }
+      continue;
+    }
+    DWORD wait_rc = WaitForSingleObject(pi.hProcess, 40);
+    if (wait_rc == WAIT_OBJECT_0) {
+      // Drain any trailing bytes after process exit
+      while (PeekNamedPipe(r_pipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+        DWORD to_read = std::min<DWORD>(avail, sizeof(buf));
+        DWORD got = 0;
+        if (!ReadFile(r_pipe, buf, to_read, &got, nullptr) || got == 0) break;
+        if (stdout_text.size() < 512 * 1024) {
+          size_t take = std::min<size_t>(got, 512 * 1024 - stdout_text.size());
+          stdout_text.append(buf, take);
+        }
+      }
+      break;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      timed_out = true;
+      TerminateProcess(pi.hProcess, 1);
+      WaitForSingleObject(pi.hProcess, 1500);
+      break;
+    }
   }
   CloseHandle(r_pipe);
-  WaitForSingleObject(pi.hProcess, 120000);
   DWORD code = 1;
   GetExitCodeProcess(pi.hProcess, &code);
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
 
+  if (timed_out) {
+    err_out = "whisper.cpp timed out after 120s and was terminated cleanly.";
+    return false;
+  }
   if (code != 0) {
     err_out = "whisper.cpp exited with error code " + std::to_string(code);
     return false;
   }
-  out_lrc = "[ti:Unverified AI Transcript]\n" + stdout_text;
+
+  // whisper.cpp -olrc writes <audio_wav_path>.lrc; fall back to stdout if absent
+  std::string lrc_content;
+  const std::string lrc_file = audio_wav_path + ".lrc";
+  if (std::filesystem::is_regular_file(std::filesystem::path(lrc_file))) {
+    std::ifstream lf(lrc_file, std::ios::binary);
+    if (lf) {
+      std::ostringstream lss;
+      lss << lf.rdbuf();
+      lrc_content = lss.str();
+    }
+    std::error_code ec;
+    std::filesystem::remove(lrc_file, ec);
+  }
+  if (ytl::trim(lrc_content).empty()) lrc_content = stdout_text;
+  if (ytl::trim(lrc_content).empty()) {
+    err_out = "whisper.cpp produced empty transcription output.";
+    return false;
+  }
+  out_lrc = "[ti:Unverified AI Transcript]\n" + lrc_content;
   return true;
 }
 
 #else
+
+bool transcribe_local_audio_whisper(const std::string&,
+                                    const std::string&,
+                                    const std::string&,
+                                    std::string& out_lrc,
+                                    std::string& err_out) {
+  out_lrc.clear();
+  err_out = "Local whisper.cpp transcription is only available on Windows with configured executable and GGML model.";
+  return false;
+}
 
 LocalAiDiscovery probe_local_ai(const studio::library::StudioSettings& settings) {
   LocalAiDiscovery d;
