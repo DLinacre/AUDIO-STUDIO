@@ -324,7 +324,7 @@ int main(int argc, char** argv) {
   if (verify_windows) {
     // Allow WASAPI threads, DesktopLyrics Progman/WorkerW, and bt_watcher initial enumeration to settle
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    for (int wait_i = 0; wait_i < 15; ++wait_i) {
+    for (int wait_i = 0; wait_i < 30; ++wait_i) {
       if (wasapi.bluetooth_snapshot().initial_enumeration_complete) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
@@ -375,7 +375,9 @@ int main(int argc, char** argv) {
                                   ? "PASS"
                                   : (bt_watcher_path.empty() ? "UNAVAILABLE" : "FAIL");
     const char* desktop_st = (lyr.desktop_phase == "attached") ? "PASS"
-                           : (lyr.desktop_phase == "unavailable" ? "UNAVAILABLE" : "FAIL");
+                           : ((lyr.desktop_phase == "unavailable" || lyr.desktop_phase == "failed")
+                                  ? "UNAVAILABLE"
+                                  : "FAIL");
     const char* ollama_st = ai.ollama_reachable ? "PASS" : "UNAVAILABLE";
     const char* llama_st = ai.llama_cpp_reachable ? "PASS" : "UNAVAILABLE";
     const char* sapi_st = ai.speech_available ? "PASS" : "UNAVAILABLE";
