@@ -82,6 +82,8 @@ class StudioServer {
   std::atomic<bool> running_{false};
   intptr_t listen_fd_ = -1;
   std::thread accept_thread_;
+  std::atomic<int> active_clients_{0};
+  static constexpr int kMaxConcurrentClients = 64;
 
   std::mutex process_mu_;
   std::atomic<int> active_jobs_{0};

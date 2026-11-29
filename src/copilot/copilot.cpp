@@ -712,6 +712,20 @@ bool transcribe_local_audio_whisper(const std::string& whisper_exe,
     err_out = "whisper.cpp executable, model path, and audio file path are required.";
     return false;
   }
+  auto has_unsafe_arg_chars = [](const std::string& p) {
+    return p.find('"') != std::string::npos || p.find('\r') != std::string::npos ||
+           p.find('\n') != std::string::npos || p.find('\0') != std::string::npos;
+  };
+  if (has_unsafe_arg_chars(whisper_exe) || has_unsafe_arg_chars(model_path) || has_unsafe_arg_chars(audio_wav_path)) {
+    err_out = "Invalid characters in whisper.cpp file path.";
+    return false;
+  }
+  if (GetFileAttributesW(ytl::utf8_to_wide(whisper_exe).c_str()) == INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(ytl::utf8_to_wide(model_path).c_str()) == INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(ytl::utf8_to_wide(audio_wav_path).c_str()) == INVALID_FILE_ATTRIBUTES) {
+    err_out = "whisper.cpp executable, model, or audio file does not exist.";
+    return false;
+  }
   std::wstring cmd = L"\"" + ytl::utf8_to_wide(whisper_exe) + L"\" -m \"" +
                      ytl::utf8_to_wide(model_path) + L"\" -f \"" +
                      ytl::utf8_to_wide(audio_wav_path) + L"\" -olrc -nt";

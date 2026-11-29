@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <vector>
 
@@ -497,6 +498,23 @@ void test_copilot_local_backends_and_security(const std::string& tmp_dir) {
   studio::server::HttpRequest bad_rep{"POST", "/api/copilot/apply", "", {{"host", host}, {"x-studio-token", srv.token()}},
                                       R"({"action_id":"run_powershell"})"};
   CHECK(srv.handle_http_request(bad_rep).status == 400);
+
+  // 5. Priority 6 static traversal, sibling prefix & UI XSS hardening checks
+  studio::server::HttpRequest enc_trav{"GET", "/%2e%2e/src/main.cpp", "", {{"host", host}}, ""};
+  CHECK(srv.handle_http_request(enc_trav).status == 400);
+  studio::server::HttpRequest dir_req{"GET", "/.", "", {{"host", host}}, ""};
+  CHECK(srv.handle_http_request(dir_req).status != 200);
+
+  std::string out_safe;
+  fs::create_directories(tmp_dir + "/base");
+  fs::create_directories(tmp_dir + "/base_sibling");
+  CHECK(!studio::library::resolve_safe_child_path(tmp_dir + "/base", "../base_sibling/x.txt", out_safe));
+
+  // Verify ui/app.js contains zero unsafe innerHTML assignments
+  std::ifstream app_js(fs::current_path().string() + "/ui/app.js");
+  std::string app_src((std::istreambuf_iterator<char>(app_js)), std::istreambuf_iterator<char>());
+  CHECK(!app_src.empty());
+  CHECK(app_src.find("innerHTML") == std::string::npos);
 }
 
 }  // namespace

@@ -318,6 +318,9 @@ void StudioServer::stop() {
     listen_fd_ = -1;
   }
   if (accept_thread_.joinable()) accept_thread_.join();
+  for (int i = 0; i < 150 && active_clients_.load() > 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
 }
 
 void StudioServer::accept_loop() {
@@ -329,12 +332,36 @@ void StudioServer::accept_loop() {
       if (!running_.load()) break;
       continue;
     }
+    if (active_clients_.load() >= kMaxConcurrentClients) {
+      static const char kBusy[] =
+          "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+          "Connection: close\r\nContent-Length: 42\r\n\r\n"
+          "{\"ok\":false,\"error\":\"Server busy\"}";
+      send(cfd, kBusy, sizeof(kBusy) - 1, 0);
+      close_sock(cfd);
+      continue;
+    }
+    active_clients_.fetch_add(1);
     std::thread(&StudioServer::handle_client, this, static_cast<intptr_t>(cfd)).detach();
   }
 }
 
 void StudioServer::handle_client(intptr_t sock_fd) {
+  struct ClientGuard {
+    std::atomic<int>& cnt;
+    ~ClientGuard() { cnt.fetch_sub(1); }
+  } cguard{active_clients_};
+
   sock_t fd = static_cast<sock_t>(sock_fd);
+#ifdef _WIN32
+  DWORD tv_ms = 10000;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+#else
+  timeval tv{10, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
   std::string raw;
   char buf[4096];
   size_t content_len = 0;
@@ -402,6 +429,10 @@ void StudioServer::handle_client(intptr_t sock_fd) {
 bool StudioServer::validate_security(const HttpRequest& req, std::string& reject_reason) const {
   // 1. Strict Host header validation (DNS rebinding defence)
   auto hit = req.headers.find("host");
+  if (hit == req.headers.end() && port_ > 0) {
+    reject_reason = "Missing Host header.";
+    return false;
+  }
   if (hit != req.headers.end()) {
     std::string h = ytl::to_lower_ascii(hit->second);
     std::string expected1 = "127.0.0.1:" + std::to_string(port_);
@@ -411,7 +442,7 @@ bool StudioServer::validate_security(const HttpRequest& req, std::string& reject
         reject_reason = "Invalid Host header.";
         return false;
       }
-    } else if (h != expected1 && h != expected2 && h != "127.0.0.1" && h != "localhost") {
+    } else if (h != expected1 && h != expected2) {
       reject_reason = "Invalid Host header.";
       return false;
     }
@@ -467,18 +498,23 @@ HttpResponse StudioServer::handle_http_request(const HttpRequest& req) {
 }
 
 HttpResponse StudioServer::serve_static(const HttpRequest& req) {
-  std::string rel = req.path;
+  std::string rel = url_decode(req.path);
   if (rel == "/" || rel.empty()) rel = "/index.html";
   if (rel.front() == '/') rel.erase(rel.begin());
 
-  // Block path traversal or nested traversal
-  if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos) {
+  // Block path traversal, nested traversal, or NUL bytes
+  if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos ||
+      rel.find('\0') != std::string::npos) {
     return json_error(400, "Invalid path.");
   }
 
   std::string target;
   if (!studio::library::resolve_safe_child_path(ui_dir_, rel, target)) {
     return json_error(400, "Path escapes UI directory.");
+  }
+  std::error_code ec;
+  if (!fs::is_regular_file(target, ec)) {
+    return json_error(404, "UI asset not found: " + rel);
   }
 
   std::string content = read_file_bytes(target);
