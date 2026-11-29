@@ -552,7 +552,10 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
          << "\"id\":\"" << studio::library::json_escape(ep.id) << "\","
          << "\"name\":\"" << studio::library::json_escape(ep.name) << "\","
          << "\"enabled\":" << (ep.enabled ? "true" : "false") << ","
+         << "\"is_primary\":" << (ep.is_primary ? "true" : "false") << ","
          << "\"is_bluetooth\":" << (ep.is_bluetooth ? "true" : "false") << ","
+         << "\"is_hands_free\":" << (ep.is_hands_free ? "true" : "false") << ","
+         << "\"is_connected\":" << (ep.is_connected ? "true" : "false") << ","
          << "\"state\":\"" << studio::audio::endpoint_state_name(ep.state) << "\","
          << "\"format\":\"" << studio::audio::sample_format_name(ep.format.format) << "\","
          << "\"sample_rate\":" << ep.format.sample_rate << ","
@@ -598,14 +601,22 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     return json_resp(200, os.str());
   }
 
-  // 2. Enumerate Devices
-  if (req.method == "GET" && req.path == "/api/devices") {
+  // 2. Enumerate & Scan Devices (auto-discovers wired & Bluetooth endpoints)
+  if ((req.method == "GET" && req.path == "/api/devices") ||
+      (req.method == "POST" && req.path == "/api/devices/scan")) {
+    if (req.method == "POST" && bridge_.refresh_audio_endpoints) {
+      bridge_.refresh_audio_endpoints();
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
     std::vector<studio::audio::DeviceDescriptor> devs;
     if (bridge_.enumerate_devices) {
       devs = bridge_.enumerate_devices();
     } else {
       for (const auto& ep : engine_.get_endpoint_configs()) {
-        devs.push_back({ep.id, ep.name, ep.is_primary, false, false, ep.is_bluetooth, false, true});
+        devs.push_back({ep.id, ep.name, ep.is_primary, false, false, ep.is_bluetooth,
+                        ep.is_hands_free, ep.is_connected, {},
+                        ep.is_bluetooth ? (ep.is_hands_free ? "Bluetooth Hands-Free" : "Bluetooth A2DP") : "Wired / System",
+                        ep.is_connected ? "active" : "unplugged"});
       }
     }
     std::ostringstream os;
@@ -616,7 +627,14 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
          << "\"name\":\"" << studio::library::json_escape(devs[i].name) << "\","
          << "\"is_default\":" << (devs[i].is_default_render ? "true" : "false") << ","
          << "\"is_bluetooth\":" << (devs[i].is_bluetooth ? "true" : "false") << ","
-         << "\"is_capture\":" << (devs[i].is_capture ? "true" : "false") << "}";
+         << "\"is_hands_free\":" << (devs[i].is_hands_free ? "true" : "false") << ","
+         << "\"is_active\":" << (devs[i].is_active ? "true" : "false") << ","
+         << "\"is_capture\":" << (devs[i].is_capture ? "true" : "false") << ","
+         << "\"connection_type\":\"" << studio::library::json_escape(devs[i].connection_type) << "\","
+         << "\"state_label\":\"" << studio::library::json_escape(devs[i].state_label) << "\","
+         << "\"sample_rate\":" << devs[i].native_format.sample_rate << ","
+         << "\"channels\":" << devs[i].native_format.channels << ","
+         << "\"format\":\"" << studio::audio::sample_format_name(devs[i].native_format.format) << "\"}";
     }
     os << "]}";
     return json_resp(200, os.str());

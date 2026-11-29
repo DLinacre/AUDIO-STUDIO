@@ -82,6 +82,7 @@ constexpr UINT ID_TRAY_QUIT = 1005;
 
 struct TrayState {
   studio::audio::AudioEngine* engine = nullptr;
+  studio::audio::WasapiBackend* wasapi = nullptr;
   studio::win::DesktopLyricsManager* desktop = nullptr;
   std::string ui_url;
   NOTIFYICONDATAW nid{};
@@ -148,6 +149,16 @@ LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
       }
       return 0;
+    case WM_POWERBROADCAST:
+      if (st && st->wasapi && (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)) {
+        st->wasapi->notify_power_resume();
+      }
+      return TRUE;
+    case WM_DEVICECHANGE:
+      if (st && st->wasapi) {
+        st->wasapi->refresh_devices_async();
+      }
+      return TRUE;
     case WM_QUERYENDSESSION:
       return TRUE;
     case WM_ENDSESSION:
@@ -243,8 +254,11 @@ int main(int argc, char** argv) {
     cfg.id = d.id;
     cfg.name = d.name;
     cfg.is_primary = (d.id == primary_id);
-    cfg.enabled = (d.id == primary_id);
+    cfg.enabled = d.is_active && (d.id == primary_id);
     cfg.is_bluetooth = d.is_bluetooth;
+    cfg.is_hands_free = d.is_hands_free;
+    cfg.is_connected = d.is_active;
+    cfg.bluetooth_latency_ms = (d.is_bluetooth && !d.is_hands_free) ? 140.0 : 0.0;
     cfg.dsp.bypass = true;  // Natural sound default!
     cfg.dsp.clarity = studio::audio::ClarityPreset::Off;
     for (const auto& saved : settings.endpoints) {
@@ -358,6 +372,7 @@ int main(int argc, char** argv) {
   if (!headless) {
     TrayState tray{};
     tray.engine = &engine;
+    tray.wasapi = &wasapi;
     tray.desktop = &desktop;
     tray.ui_url = server.authorized_ui_url();
 

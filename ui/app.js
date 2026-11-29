@@ -1,5 +1,14 @@
 const TOKEN = window.__STUDIO_TOKEN__ || "";
 
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 async function api(method, path, body = null) {
   const opts = {
     method,
@@ -33,64 +42,193 @@ function fmtMs(ms) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function updateLiveClock() {
+  const now = new Date();
+  const tEl = document.getElementById("liveClockTime");
+  const dEl = document.getElementById("liveClockDate");
+  if (tEl) tEl.textContent = now.toTimeString().slice(0, 8);
+  if (dEl) {
+    dEl.textContent = now.toLocaleDateString(undefined, {
+      weekday: "short",
+      day: "2-digit",
+      month: "short",
+      year: "numeric"
+    });
+  }
+}
+updateLiveClock();
+setInterval(updateLiveClock, 1000);
+
 // Navigation
 const TITLES = {
-  "now-playing": ["Now Playing", "Single authoritative transport clock & live lyrics"],
-  "routing": ["Audio Routing", "Multi-speaker WASAPI synchronization, ASRC drift & DSP bypass"],
+  "now-playing": ["Now Playing", "Single authoritative transport clock, Bluetooth sync & live lyrics"],
+  "routing": ["Audio Routing", "Automatic Bluetooth discovery, multi-speaker ASRC drift & natural DSP bypass"],
   "desktop-lyrics": ["Desktop Lyrics", "Windows WorkerW wallpaper overlay, SMTC & LRCLIB search"],
   "karaoke": ["Karaoke Studio", "Centre-vocal reduction, live pitch monitor & WAV recorder"],
-  "library": ["Library & Queue", "Local audio tracks, party queue & curated online catalog"],
+  "library": ["Music Library", "Local audio tracks, party queue & curated online catalog"],
   "copilot": ["Audio Copilot", "Diagnostic-backed explanations & safe user-confirmed repairs"],
   "diagnostics": ["Diagnostics & Settings", "Hardware clock drift, underruns & UI themes"]
 };
 
+function activateTab(tab) {
+  if (!TITLES[tab]) return;
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === `tab-${tab}`));
+  document.getElementById("pageTitle").textContent = TITLES[tab][0];
+  document.getElementById("pageSub").textContent = TITLES[tab][1];
+}
+
 document.querySelectorAll(".nav-btn").forEach(btn => {
-  btn.addEventListener("click", () => {
-    const tab = btn.dataset.tab;
-    document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b === btn));
-    document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === `tab-${tab}`));
-    document.getElementById("pageTitle").textContent = TITLES[tab][0];
-    document.getElementById("pageSub").textContent = TITLES[tab][1];
-  });
+  btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+});
+document.querySelectorAll("[data-jump-tab]").forEach(btn => {
+  btn.addEventListener("click", () => activateTab(btn.dataset.jumpTab));
 });
 
 let lastState = null;
+let lastDevices = [];
+let lastEndpointSignature = "";
 
-function drawSpectrum(bins) {
-  const cv = document.getElementById("spectrumCanvas");
+function drawBars(canvasId, bins, barCountOverride = 0) {
+  const cv = document.getElementById(canvasId);
   if (!cv) return;
   const ctx = cv.getContext("2d");
   const w = cv.width, h = cv.height;
   ctx.clearRect(0, 0, w, h);
   if (!bins || !bins.length) return;
-  const bw = w / bins.length;
-  for (let i = 0; i < bins.length; i++) {
-    const val = Math.min(1, Math.max(0, bins[i] * 2.5));
-    const bh = val * (h - 10);
-    ctx.fillStyle = "#38bdf8";
-    ctx.fillRect(i * bw + 3, h - bh, Math.max(4, bw - 6), bh);
+
+  const count = barCountOverride || bins.length;
+  const bw = w / count;
+  const grad = ctx.createLinearGradient(0, h, 0, 0);
+  grad.addColorStop(0, "#38bdf8");
+  grad.addColorStop(0.55, "#818cf8");
+  grad.addColorStop(1, "#e879f9");
+  ctx.fillStyle = grad;
+
+  for (let i = 0; i < count; i++) {
+    const srcIdx = Math.min(bins.length - 1, Math.floor((i * bins.length) / count));
+    const val = Math.min(1, Math.max(0.05, bins[srcIdx] * 2.5));
+    const bh = val * (h - 6);
+    ctx.fillRect(i * bw + 2, h - bh, Math.max(3, bw - 4), bh);
   }
+}
+
+function renderRailDevices(endpoints, devices) {
+  const list = document.getElementById("railDevicesList");
+  const btBanner = document.getElementById("discoveredBtBanner");
+
+  // Merge runtime endpoints with discovered Bluetooth/system descriptors
+  const merged = new Map();
+  (devices || []).forEach(d => {
+    if (d.is_capture) return;
+    merged.set(d.id, {
+      id: d.id,
+      name: d.name,
+      is_bluetooth: !!d.is_bluetooth,
+      is_hands_free: !!d.is_hands_free,
+      is_connected: d.is_active !== false,
+      is_primary: !!d.is_default,
+      enabled: false,
+      state: d.is_active ? "standby" : "disconnected",
+      sample_rate: d.sample_rate || 48000,
+      connection_type: d.connection_type || (d.is_bluetooth ? "Bluetooth A2DP" : "Wired / System"),
+      applied_delay_ms: 0
+    });
+  });
+  (endpoints || []).forEach(ep => {
+    const prev = merged.get(ep.id) || {};
+    merged.set(ep.id, {
+      ...prev,
+      ...ep,
+      connection_type: prev.connection_type || (ep.is_bluetooth ? (ep.is_hands_free ? "Bluetooth Hands-Free" : "Bluetooth A2DP") : "Wired / System")
+    });
+  });
+
+  const rows = Array.from(merged.values());
+  const btRows = rows.filter(r => r.is_bluetooth);
+  const btConnected = btRows.filter(r => r.is_connected !== false);
+
+  const navBtEl = document.getElementById("navBtCount");
+  if (navBtEl) navBtEl.textContent = `${btConnected.length} BT`;
+
+  const diagBtEl = document.getElementById("railDiagBtCount");
+  if (diagBtEl) diagBtEl.textContent = `${btConnected.length} active / ${btRows.length} paired`;
+
+  if (btBanner) {
+    if (!btRows.length) {
+      btBanner.innerHTML = `<span><strong>Bluetooth Auto-Discovery:</strong> No Bluetooth audio devices currently detected. Pair or turn on a Bluetooth speaker and click <em>Scan Bluetooth &amp; Audio Devices</em>.</span>`;
+    } else {
+      const names = btRows.map(b =>
+        `<span class="badge ${b.is_connected !== false ? "badge-glow" : "badge-warn"}">${esc(b.name)} (${b.is_connected !== false ? (b.is_hands_free ? "Hands-Free" : "Connected") : "Paired / Offline"})</span>`
+      ).join(" ");
+      btBanner.innerHTML = `<div><strong>Bluetooth Devices Detected (${btConnected.length} connected):</strong></div><div class="btn-row">${names}</div>`;
+    }
+  }
+
+  if (!list) return;
+  if (!rows.length) {
+    list.innerHTML = `<div class="hint">No audio outputs detected yet. Click Scan Bluetooth to probe WASAPI endpoints.</div>`;
+    return;
+  }
+
+  list.innerHTML = "";
+  rows.forEach(ep => {
+    const item = document.createElement("div");
+    item.className = "rail-dev-item";
+    const ledCls = ep.is_connected === false ? "led-off" : (ep.enabled ? (ep.is_bluetooth ? "led-bt" : "led-on") : "led-off");
+    const tag = ep.is_bluetooth
+      ? (ep.is_hands_free ? "BT Voice" : (ep.is_connected === false ? "BT Offline" : "Bluetooth"))
+      : (ep.is_primary ? "Primary" : "Wired");
+    item.innerHTML = `
+      <div class="rail-dev-left">
+        <span class="led ${ledCls}"></span>
+        <div style="min-width:0;">
+          <div class="rail-dev-name" title="${esc(ep.name || ep.id)}">${esc(ep.name || ep.id)}</div>
+          <div class="rail-dev-sub">${esc(tag)} &middot; ${ep.sample_rate || 48000} Hz</div>
+        </div>
+      </div>
+      <label class="btn-row" style="flex-shrink:0;">
+        <input type="checkbox" ${ep.enabled ? "checked" : ""} ${ep.is_connected === false ? "disabled" : ""} />
+      </label>
+    `;
+    const chk = item.querySelector("input[type='checkbox']");
+    chk.addEventListener("change", e => {
+      api("POST", "/api/routing/endpoint", { id: ep.id, enabled: e.target.checked })
+        .then(() => {
+          showToast(`${e.target.checked ? "Enabled" : "Disabled"} "${ep.name || ep.id}"`);
+          refreshState();
+        })
+        .catch(err => showToast(err.message, true));
+    });
+    list.appendChild(item);
+  });
 }
 
 function renderEndpoints(endpoints) {
   const wrap = document.getElementById("endpointsContainer");
   if (!endpoints.length) {
-    wrap.innerHTML = `<div class="hint">No audio endpoints detected yet. On Windows, WASAPI endpoints appear automatically.</div>`;
+    wrap.innerHTML = `<div class="card"><div class="hint">No audio endpoints detected yet. On Windows, WASAPI wired and Bluetooth endpoints appear automatically. Click "Scan Bluetooth &amp; Audio Devices" above to refresh.</div></div>`;
     return;
   }
   wrap.innerHTML = "";
   endpoints.forEach(ep => {
     const row = document.createElement("div");
-    row.className = "endpoint-row";
+    row.className = "endpoint-row" + (ep.is_bluetooth ? " is-bt" : "");
+    const typeLabel = ep.is_bluetooth
+      ? (ep.is_hands_free ? "Bluetooth Hands-Free (Low-Bandwidth Voice)" : "Bluetooth Stereo (A2DP)")
+      : "Wired / System";
+    const stateCls = ep.state === "active" ? "badge-ok" : (ep.state === "disconnected" ? "badge-warn" : "");
     row.innerHTML = `
       <div class="endpoint-top">
-        <div>
-          <strong>${ep.name || ep.id}</strong>
-          <span class="badge">${ep.state}</span>
-          <span class="mono">${ep.sample_rate} Hz · ${ep.format} · ${ep.channels}ch · ${ep.is_bluetooth ? "Bluetooth" : "Wired"}</span>
+        <div class="btn-row">
+          <strong>${esc(ep.name || ep.id)}</strong>
+          ${ep.is_primary ? `<span class="badge badge-glow">Primary</span>` : ""}
+          <span class="badge ${stateCls}">${esc(ep.state)}</span>
+          <span class="badge">${esc(typeLabel)}</span>
+          <span class="mono">${ep.sample_rate} Hz &middot; ${esc(ep.format)} &middot; ${ep.channels}ch</span>
         </div>
         <div class="btn-row">
-          <button class="btn btn-ghost" data-act="primary">Set Primary</button>
+          <button class="btn btn-ghost btn-sm" data-act="primary">Set Primary</button>
           <label><input type="checkbox" ${ep.enabled ? "checked" : ""} data-act="toggle" /> Enabled</label>
         </div>
       </div>
@@ -125,10 +263,14 @@ function renderEndpoints(endpoints) {
     row.querySelector('[data-act="primary"]').addEventListener("click", () =>
       api("POST", "/api/routing/mode", { primary_device_id: ep.id }).then(() => {
         showToast(`Primary endpoint set to "${ep.name || ep.id}"`);
+        lastEndpointSignature = "";
         refreshState();
       }).catch(err => showToast(err.message, true)));
     row.querySelector('[data-act="toggle"]').addEventListener("change", e =>
-      api("POST", "/api/routing/endpoint", { id: ep.id, enabled: e.target.checked }).catch(err => showToast(err.message, true)));
+      api("POST", "/api/routing/endpoint", { id: ep.id, enabled: e.target.checked }).then(() => {
+        lastEndpointSignature = "";
+        refreshState();
+      }).catch(err => showToast(err.message, true)));
     row.querySelector('[data-act="offset"]').addEventListener("change", e =>
       api("POST", "/api/routing/endpoint", { id: ep.id, user_offset_ms: Number(e.target.value) }).catch(err => showToast(err.message, true)));
     row.querySelector('[data-act="bt"]').addEventListener("change", e =>
@@ -146,19 +288,36 @@ function renderEndpoints(endpoints) {
 function renderDiagnosticsTable(endpoints) {
   const wrap = document.getElementById("diagTableWrap");
   let html = `<table class="diag-table"><thead><tr>
-    <th>Endpoint</th><th>State</th><th>Format</th><th>Drift (ppm)</th>
+    <th>Endpoint</th><th>Type</th><th>State</th><th>Format</th><th>Drift (ppm)</th>
     <th>Buffer (ms)</th><th>ASRC Ratio</th><th>Underruns</th><th>Recoveries</th><th>Error</th>
   </tr></thead><tbody>`;
   endpoints.forEach(ep => {
+    const kind = ep.is_bluetooth ? (ep.is_hands_free ? "BT Hands-Free" : "Bluetooth") : "Wired";
     html += `<tr>
-      <td>${ep.name || ep.id}</td><td>${ep.state}</td><td>${ep.sample_rate} Hz ${ep.format}</td>
+      <td>${esc(ep.name || ep.id)}</td><td>${esc(kind)}</td><td>${esc(ep.state)}</td><td>${ep.sample_rate} Hz ${esc(ep.format)}</td>
       <td>${ep.drift_ppm.toFixed(1)}</td><td>${ep.buffer_depth_ms.toFixed(2)}</td>
       <td>${ep.resampling_ratio.toFixed(6)}</td><td>${ep.underruns}</td>
-      <td>${ep.recovery_events}</td><td>${ep.last_error || "—"}</td>
+      <td>${ep.recovery_events}</td><td>${esc(ep.last_error || "—")}</td>
     </tr>`;
   });
   html += `</tbody></table>`;
   wrap.innerHTML = html;
+}
+
+async function scanDevices(announce = false) {
+  try {
+    const res = await api(announce ? "POST" : "GET", announce ? "/api/devices/scan" : "/api/devices");
+    lastDevices = res.devices || [];
+    if (lastState) renderRailDevices(lastState.endpoints, lastDevices);
+    if (announce) {
+      const bt = lastDevices.filter(d => d.is_bluetooth && d.is_active);
+      showToast(`Scan complete: ${lastDevices.length} outputs found (${bt.length} active Bluetooth).`);
+      lastEndpointSignature = "";
+      refreshState();
+    }
+  } catch (e) {
+    if (announce) showToast(e.message, true);
+  }
 }
 
 async function refreshState() {
@@ -168,14 +327,38 @@ async function refreshState() {
     document.body.dataset.theme = s.settings.ui_theme || "cyberpunk";
     document.getElementById("uiThemeSelect").value = s.settings.ui_theme || "cyberpunk";
 
-    document.getElementById("engineStatusPill").textContent = s.paused ? "Engine Paused" : "Engine Active";
-    document.getElementById("enginePauseBtn").textContent = s.paused ? "Resume Engine" : "Pause Engine";
     const totalUnd = s.endpoints.reduce((a, b) => a + b.underruns, 0);
+    const activeEps = s.endpoints.filter(e => e.enabled && e.state === "active");
+    const maxDelayDiff = activeEps.length > 1
+      ? Math.max(...activeEps.map(e => e.applied_delay_ms)) - Math.min(...activeEps.map(e => e.applied_delay_ms))
+      : 0;
+
+    const healthDot = document.getElementById("engineHealthDot");
+    const pill = document.getElementById("engineStatusPill");
+    if (s.paused) {
+      healthDot.className = "health-dot paused";
+      pill.textContent = "Engine Paused";
+    } else if (s.engine_errors > 0 && activeEps.length === 0) {
+      healthDot.className = "health-dot err";
+      pill.textContent = "Check Diagnostics";
+    } else {
+      healthDot.className = "health-dot";
+      pill.textContent = "All Systems Online";
+    }
+
+    document.getElementById("enginePauseBtn").textContent = s.paused ? "Resume Engine" : "Pause Engine";
     document.getElementById("sidebarClockStat").textContent = `${s.sample_rate} Hz · ${totalUnd} underruns`;
 
     document.getElementById("meterL").style.width = `${Math.min(100, s.peak_left * 100)}%`;
     document.getElementById("meterR").style.width = `${Math.min(100, s.peak_right * 100)}%`;
     document.getElementById("transportModeBadge").textContent = s.mode === "loopback" ? "Loopback Mirror" : "Studio Transport";
+
+    const playIcon = document.getElementById("npPlayIcon");
+    if (playIcon) {
+      playIcon.innerHTML = s.transport_playing
+        ? `<path d="M6 5h4v14H6zm8 0h4v14h-4z"/>`
+        : `<path d="M8 5v14l11-7z"/>`;
+    }
 
     document.getElementById("npTimeLabel").textContent = `${fmtMs(s.transport_pos_ms)} / ${fmtMs(s.transport_duration_ms)}`;
     if (s.transport_duration_ms > 0) {
@@ -184,25 +367,53 @@ async function refreshState() {
 
     document.getElementById("desktopAttachBadge").textContent = s.lyrics.desktop_phase || "unknown";
     document.getElementById("desktopAttachDetail").textContent = s.lyrics.desktop_detail || "No desktop status reported yet.";
+    document.getElementById("overviewDesktopBadge").textContent = s.lyrics.desktop_phase || "unknown";
+    document.getElementById("overviewDesktopDetail").textContent = s.lyrics.desktop_detail || "Wallpaper overlay status";
+
     if (s.lyrics.track_title) {
       document.getElementById("npTitle").textContent = s.lyrics.track_title;
       document.getElementById("npArtist").textContent = s.lyrics.track_artist || "Unknown Artist";
+    } else {
+      document.getElementById("npTitle").textContent = "System Audio / Ready";
+      document.getElementById("npArtist").textContent = "Play any Windows media app or load a local track from Music Library";
     }
     document.getElementById("npLyricsBadge").textContent = s.lyrics.state || "idle";
 
     document.getElementById("micToggleBtn").textContent = s.mic_enabled ? "Disable Mic" : "Enable Mic";
     document.getElementById("micNoteDisplay").textContent = s.mic_note || "--";
     document.getElementById("micHzDisplay").textContent = `${s.mic_pitch_hz.toFixed(1)} Hz · Peak ${s.mic_peak.toFixed(2)}`;
+    document.getElementById("npMicNote").textContent = s.mic_note || "--";
+    document.getElementById("npMicHz").textContent = `${s.mic_pitch_hz.toFixed(1)} Hz`;
+    document.getElementById("npMicStateBadge").textContent = s.mic_enabled ? "Mic Live" : "Mic Off";
 
-    drawSpectrum(s.spectrum);
+    // Right rail diagnostics summary
+    document.getElementById("railDiagSr").textContent = `${s.sample_rate} Hz`;
+    document.getElementById("railDiagEndpoints").textContent = `${activeEps.length} / ${s.endpoints.length}`;
+    document.getElementById("railDiagUnderruns").textContent = `${totalUnd}`;
+    document.getElementById("railDiagSync").textContent = activeEps.length > 1
+      ? `Offset Δ ${maxDelayDiff.toFixed(1)} ms`
+      : (activeEps.length === 1 ? "Single Output" : "Idle");
+    document.getElementById("railDiagBadge").textContent = s.paused ? "Paused" : (totalUnd > 0 ? "Check" : "Healthy");
+    document.getElementById("railSyncBadge").textContent = activeEps.length > 0 ? `${activeEps.length} Active` : "Standby";
+    document.getElementById("railDriftSummary").textContent = activeEps.length
+      ? `Max Delay Δ: ${maxDelayDiff.toFixed(1)} ms · Natural Flat Bypass`
+      : `Waiting for active audio endpoints`;
+
+    drawBars("spectrumCanvas", s.spectrum);
+    drawBars("sidebarSpectrumCanvas", s.spectrum, 16);
     renderDiagnosticsTable(s.endpoints);
-    if (!document.getElementById("endpointsContainer").dataset.rendered ||
-        document.getElementById("endpointsContainer").childElementCount !== s.endpoints.length) {
+    renderRailDevices(s.endpoints, lastDevices);
+
+    // Re-render full routing rows only when endpoint list/states/primary changed AND user isn't typing inside it
+    const epSig = s.endpoints.map(e => `${e.id}:${e.state}:${e.enabled}:${e.is_primary}:${e.is_bluetooth}`).join("|");
+    const routingWrap = document.getElementById("endpointsContainer");
+    if (epSig !== lastEndpointSignature && !routingWrap.contains(document.activeElement)) {
+      lastEndpointSignature = epSig;
       renderEndpoints(s.endpoints);
-      document.getElementById("endpointsContainer").dataset.rendered = "1";
     }
   } catch (err) {
     document.getElementById("engineStatusPill").textContent = "Disconnected";
+    document.getElementById("engineHealthDot").className = "health-dot err";
   }
 }
 
@@ -211,25 +422,54 @@ async function refreshLibrary() {
     const q = document.getElementById("libSearchInput").value || "";
     const data = await api("GET", `/api/library?q=${encodeURIComponent(q)}`);
     const lib = document.getElementById("libraryList");
+    const quick = document.getElementById("quickLibraryList");
     lib.innerHTML = "";
+    quick.innerHTML = "";
+
     if (!data.tracks.length) {
       lib.innerHTML = `<div class="hint">No local tracks imported yet.</div>`;
+      quick.innerHTML = `<div class="hint">Import a WAV/MP3/FLAC in Music Library to play directly or create a karaoke stem.</div>`;
+    } else {
+      data.tracks.slice(0, 4).forEach(t => {
+        const qrow = document.createElement("div");
+        qrow.className = "lib-row";
+        qrow.innerHTML = `
+          <div class="lib-top">
+            <div style="min-width:0;">
+              <strong>${esc(t.title)}</strong>
+              <div class="mono">${esc(t.artist || "Unknown")} &middot; Lyrics: ${esc(t.lyrics_status)}</div>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-primary btn-sm" data-qplay="${esc(t.id)}">Play</button>
+              <button class="btn btn-ghost btn-sm" data-qadd="${esc(t.id)}">+Queue</button>
+            </div>
+          </div>
+        `;
+        qrow.querySelector("[data-qplay]").addEventListener("click", () =>
+          api("POST", "/api/transport/load", { track_id: t.id })
+            .then(() => showToast(`Loaded "${t.title}" onto Studio Transport.`))
+            .catch(e => showToast(e.message, true)));
+        qrow.querySelector("[data-qadd]").addEventListener("click", () =>
+          api("POST", "/api/queue", { action: "add", track_id: t.id }).then(refreshLibrary));
+        quick.appendChild(qrow);
+      });
     }
+
     data.tracks.forEach(t => {
       const row = document.createElement("div");
       row.className = "lib-row";
       row.innerHTML = `
         <div class="lib-top">
           <div>
-            <strong>${t.title}</strong> <span class="muted">${t.artist || ""}</span>
-            <div class="mono">Karaoke: ${t.karaoke_status}${t.karaoke_method ? " (" + t.karaoke_method + ")" : ""} · Lyrics: ${t.lyrics_status}</div>
-            ${t.karaoke_error ? `<div class="mono" style="color:var(--err)">${t.karaoke_error}</div>` : ""}
+            <strong>${esc(t.title)}</strong> <span class="hint">${esc(t.artist || "")}</span>
+            <div class="mono">Karaoke: ${esc(t.karaoke_status)}${t.karaoke_method ? " (" + esc(t.karaoke_method) + ")" : ""} &middot; Lyrics: ${esc(t.lyrics_status)}</div>
+            ${t.karaoke_error ? `<div class="mono" style="color:var(--err)">${esc(t.karaoke_error)}</div>` : ""}
           </div>
           <div class="btn-row">
-            <button class="btn btn-primary" data-act="play">Play</button>
-            <button class="btn btn-ghost" data-act="inst">Create Instrumental</button>
-            <button class="btn btn-ghost" data-act="queue">+ Queue</button>
-            <button class="btn btn-ghost" data-act="del">Delete</button>
+            <button class="btn btn-primary btn-sm" data-act="play">Play</button>
+            <button class="btn btn-ghost btn-sm" data-act="inst">Create Instrumental</button>
+            <button class="btn btn-ghost btn-sm" data-act="queue">+ Queue</button>
+            <button class="btn btn-ghost btn-sm" data-act="del">Delete</button>
           </div>
         </div>
       `;
@@ -263,7 +503,7 @@ async function refreshLibrary() {
     data.queue.forEach((t, idx) => {
       const div = document.createElement("div");
       div.className = "lib-row";
-      div.innerHTML = `<div class="lib-top"><span>${idx + 1}. <strong>${t.title}</strong> (${t.artist || "Unknown"})</span></div>`;
+      div.innerHTML = `<div class="lib-top"><span>${idx + 1}. <strong>${esc(t.title)}</strong> (${esc(t.artist || "Unknown")})</span></div>`;
       qWrap.appendChild(div);
     });
 
@@ -273,15 +513,15 @@ async function refreshLibrary() {
       const div = document.createElement("div");
       div.className = "lib-row";
       div.innerHTML = `<div class="lib-top">
-        <div><strong>${t.title}</strong> <span class="mono">${t.artist} · ${t.genre}</span></div>
-        <a class="btn btn-ghost" href="${t.external_url}" target="_blank" rel="noopener">Open Source</a>
+        <div><strong>${esc(t.title)}</strong> <span class="mono">${esc(t.artist)} &middot; ${esc(t.genre)}</span></div>
+        <a class="btn btn-ghost btn-sm" href="${esc(t.external_url)}" target="_blank" rel="noopener">Open Source</a>
       </div>`;
       cWrap.appendChild(div);
     });
   } catch (e) {}
 }
 
-// Wire controls
+// Wire transport & overview controls
 document.getElementById("masterVolSlider").addEventListener("input", e =>
   api("POST", "/api/transport/control", { master_volume: Number(e.target.value) }).catch(() => {}));
 document.getElementById("masterMuteBtn").addEventListener("click", () =>
@@ -291,6 +531,11 @@ document.getElementById("enginePauseBtn").addEventListener("click", () =>
 
 document.getElementById("npPlayBtn").addEventListener("click", () =>
   api("POST", "/api/transport/control", { playing: !(lastState && lastState.transport_playing) }).catch(() => {}));
+document.getElementById("npPrevBtn").addEventListener("click", () =>
+  api("POST", "/api/transport/control", { seek_ms: 0 }).catch(() => {}));
+document.getElementById("npNextBtn").addEventListener("click", () =>
+  api("POST", "/api/queue", { action: "next" }).then(r => { showToast(`Playing "${r.title}"`); refreshLibrary(); }).catch(e => showToast(e.message, true)));
+
 document.getElementById("npSeekSlider").addEventListener("change", e => {
   if (!lastState || !lastState.transport_duration_ms) return;
   const ms = (Number(e.target.value) / 1000) * lastState.transport_duration_ms;
@@ -306,9 +551,33 @@ document.getElementById("npPitchSlider").addEventListener("input", e => {
 });
 document.getElementById("npVocalSlider").addEventListener("input", e => {
   const v = Number(e.target.value);
-  document.getElementById("npVocalVal").textContent = v < 0.2 ? "Original" : (v > 0.8 ? "Instrumental" : `${Math.round(v*100)}% Inst`);
+  setVocalUi(v);
   api("POST", "/api/transport/control", { vocal_mix: v }).catch(() => {});
 });
+
+function setVocalUi(v) {
+  document.getElementById("npVocalSlider").value = v;
+  document.getElementById("npVocalVal").textContent = v < 0.2 ? "Original" : (v > 0.8 ? "Instrumental" : `${Math.round(v * 100)}% Inst`);
+  document.querySelectorAll("[data-vocal-preset]").forEach(btn => {
+    const pv = Number(btn.dataset.vocalPreset);
+    btn.classList.toggle("active", Math.abs(pv - v) < 0.15);
+  });
+}
+
+document.querySelectorAll("[data-vocal-preset]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const v = Number(btn.dataset.vocalPreset);
+    setVocalUi(v);
+    api("POST", "/api/transport/control", { vocal_mix: v }).catch(() => {});
+  });
+});
+document.getElementById("openKaraokeQuickBtn").addEventListener("click", () => activateTab("karaoke"));
+
+// Device scan & routing buttons
+document.getElementById("scanDevicesBtn").addEventListener("click", () => scanDevices(true));
+document.getElementById("railScanBtBtn").addEventListener("click", () => scanDevices(true));
+document.getElementById("railTestChimeBtn").addEventListener("click", () =>
+  api("POST", "/api/routing/test-tone").then(() => showToast("Playing stereo sync test chime...")));
 
 document.getElementById("modeLoopbackBtn").addEventListener("click", () =>
   api("POST", "/api/routing/mode", { mode: "loopback" }).then(() => showToast("Switched to System Loopback Mirror")));
@@ -319,6 +588,7 @@ document.getElementById("syncToneBtn").addEventListener("click", () =>
 document.getElementById("calibrateBtn").addEventListener("click", () =>
   api("POST", "/api/routing/calibrate").then(r => showToast(r.note)));
 
+// Desktop Lyrics controls
 document.getElementById("dlFontSlider").addEventListener("input", e =>
   document.getElementById("dlFontVal").textContent = `${Number(e.target.value).toFixed(2)}x`);
 document.getElementById("dlApplyBtn").addEventListener("click", () =>
@@ -341,10 +611,14 @@ async function refreshLyrics() {
     activeTrackId = l.track_id || "";
     document.getElementById("npOffsetBadge").textContent = `${l.track_offset_ms || 0} ms`;
     const stage = document.getElementById("npLyricsStage");
+    const miniPrev = document.getElementById("desktopMiniPreviewText");
+
     if (!l.lines || !l.lines.length) {
       stage.innerHTML = `<div class="lyric-muted">Play media or search LRCLIB in Desktop Lyrics to view timed lines.</div>`;
+      if (miniPrev) miniPrev.textContent = "No active synced lines yet";
       return;
     }
+
     stage.innerHTML = "";
     l.lines.forEach((line, idx) => {
       const div = document.createElement("div");
@@ -355,6 +629,12 @@ async function refreshLyrics() {
         div.scrollIntoView({ block: "nearest", behavior: "smooth" });
       }
     });
+
+    if (miniPrev) {
+      const activeIdx = Math.max(0, l.active_index || 0);
+      const snippet = l.lines.slice(activeIdx, activeIdx + 2).map(x => x.text || "♪").join("\n");
+      miniPrev.textContent = snippet || "Lyrics Ready";
+    }
   } catch (e) {}
 }
 
@@ -370,10 +650,10 @@ document.getElementById("lrcLookupBtn").addEventListener("click", async () => {
   try {
     const res = await api("POST", "/api/lyrics/lookup", { title, artist });
     lastLookupLrc = res;
-    box.innerHTML = res.lines.map(l => `<div class="lyric-line"><span class="mono">[${fmtMs(l.t_ms)}]</span> ${l.text}</div>`).join("");
+    box.innerHTML = res.lines.map(l => `<div class="lyric-line"><span class="mono">[${fmtMs(l.t_ms)}]</span> ${esc(l.text)}</div>`).join("");
   } catch (e) {
     lastLookupLrc = null;
-    box.innerHTML = `<div class="lyric-muted">${e.message}</div>`;
+    box.innerHTML = `<div class="lyric-muted">${esc(e.message)}</div>`;
   }
 });
 
@@ -446,16 +726,21 @@ document.getElementById("queueNextBtn").addEventListener("click", () =>
 document.getElementById("queueClearBtn").addEventListener("click", () =>
   api("POST", "/api/queue", { action: "clear" }).then(refreshLibrary));
 
-async function askCopilot(question) {
+async function askCopilot(question, compactTarget = false) {
   const box = document.getElementById("copilotAnswerBox");
+  const railBox = document.getElementById("railCopilotReply");
   const actRow = document.getElementById("copilotActionsRow");
   actRow.innerHTML = "";
   try {
     const res = await api("POST", "/api/copilot/ask", { question });
-    box.textContent = `[Model: ${res.model_used}]\n\n${res.answer}\n\n--- Live Diagnostics ---\n${res.diagnostic_summary}`;
+    const fullText = `[Model: ${res.model_used}]\n\n${res.answer}\n\n--- Live Diagnostics ---\n${res.diagnostic_summary}`;
+    box.textContent = fullText;
+    if (railBox) railBox.textContent = res.answer;
+    if (compactTarget && railBox) railBox.scrollTop = 0;
+
     (res.suggested_actions || []).forEach(a => {
       const b = document.createElement("button");
-      b.className = "btn btn-primary";
+      b.className = "btn btn-primary btn-sm";
       b.textContent = a.label;
       b.title = a.description;
       b.addEventListener("click", async () => {
@@ -467,13 +752,19 @@ async function askCopilot(question) {
       actRow.appendChild(b);
     });
   } catch (e) {
-    box.textContent = `Copilot error: ${e.message}`;
+    const msg = `Copilot error: ${e.message}`;
+    box.textContent = msg;
+    if (railBox) railBox.textContent = msg;
   }
 }
 
 document.querySelectorAll(".copilot-q").forEach(b => b.addEventListener("click", () => askCopilot(b.dataset.q)));
 document.getElementById("copilotAskBtn").addEventListener("click", () =>
   askCopilot(document.getElementById("copilotQuestionInput").value.trim()));
+document.querySelectorAll(".rail-copilot-q").forEach(b => b.addEventListener("click", () => askCopilot(b.dataset.q, true)));
+document.getElementById("railCopilotSendBtn").addEventListener("click", () =>
+  askCopilot(document.getElementById("railCopilotInput").value.trim(), true));
+
 document.getElementById("copilotEnableChk").addEventListener("change", e =>
   api("POST", "/api/settings", { copilot_enabled: e.target.checked }).then(() => showToast("Copilot preference updated.")));
 document.getElementById("uiThemeSelect").addEventListener("change", e =>
@@ -486,7 +777,9 @@ api("GET", "/api/copilot/status").then(d => {
 }).catch(() => {});
 
 refreshState();
+scanDevices(false);
 refreshLibrary();
 refreshLyrics();
 setInterval(refreshState, 250);
 setInterval(refreshLyrics, 500);
+setInterval(() => scanDevices(false), 5000);

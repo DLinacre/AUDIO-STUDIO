@@ -40,6 +40,8 @@ struct OutputEndpointConfig {
   std::string name;
   bool is_primary = false;
   bool is_bluetooth = false;
+  bool is_hands_free = false;
+  bool is_connected = true;
   bool enabled = false;
   SpeakerDspConfig dsp;
   double bluetooth_latency_ms = 0.0;
@@ -51,6 +53,8 @@ struct OutputEndpointDiagnostics {
   std::string name;
   bool is_primary = false;
   bool is_bluetooth = false;
+  bool is_hands_free = false;
+  bool is_connected = true;
   bool enabled = false;
   EndpointState state = EndpointState::Standby;
   AudioFormat format;

@@ -280,6 +280,19 @@ void test_server_security_and_api(const std::string& tmp_dir) {
     CHECK(r.status == 200);
     CHECK(r.body.find("Living Room BT") != std::string::npos);
   }
+  // 10. Bluetooth/device scan & static stage backdrop image serving
+  {
+    studio::server::HttpRequest req{"POST", "/api/devices/scan", "", {{"host", host}, {"x-studio-token", srv.token()}}, "{}"};
+    auto r = srv.handle_http_request(req);
+    CHECK(r.status == 200);
+    CHECK(r.body.find("Living Room BT") != std::string::npos);
+    CHECK(r.body.find("Bluetooth A2DP") != std::string::npos);
+
+    studio::server::HttpRequest img_req{"GET", "/mountain-night.jpg", "", {{"host", host}}, ""};
+    auto ir = srv.handle_http_request(img_req);
+    CHECK(ir.status == 200);
+    CHECK(ir.content_type == "image/jpeg");
+  }
 
   srv.stop();
 }

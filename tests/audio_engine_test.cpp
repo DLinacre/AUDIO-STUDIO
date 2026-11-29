@@ -419,6 +419,68 @@ void test_bluetooth_stall_recovery() {
   assert(res.render(out.data(), 480, 1.0, cfg));
 }
 
+void test_bluetooth_hotplug_discovery_and_safeguards() {
+  std::printf("[TEST] Bluetooth dynamic hotplug discovery, Hands-Free flagging & disconnect safeguard...\n");
+  AudioEngine engine;
+
+  OutputEndpointConfig wired;
+  wired.id = "wired-main";
+  wired.name = "Realtek Speakers";
+  wired.is_primary = true;
+  wired.enabled = true;
+  wired.is_connected = true;
+  engine.upsert_endpoint_config(wired);
+  engine.set_primary_device(wired.id);
+
+  AudioFormat fmt;
+  fmt.sample_rate = 48000;
+  fmt.channels = 2;
+  fmt.format = SampleFormat::Float32;
+  engine.update_endpoint_runtime("wired-main", EndpointState::Active, fmt, 10.0, 0, 48000, 1000000, 0.0);
+
+  // Hotplug a new Bluetooth A2DP speaker + Hands-Free profile mid-stream
+  OutputEndpointConfig bt_a2dp;
+  bt_a2dp.id = "bt-jbl";
+  bt_a2dp.name = "JBL Flip 6 Stereo";
+  bt_a2dp.is_bluetooth = true;
+  bt_a2dp.is_hands_free = false;
+  bt_a2dp.is_connected = true;
+  bt_a2dp.bluetooth_latency_ms = 140.0;
+  bt_a2dp.enabled = true;
+  engine.upsert_endpoint_config(bt_a2dp);
+
+  OutputEndpointConfig bt_hf;
+  bt_hf.id = "bt-jbl-hf";
+  bt_hf.name = "JBL Flip 6 Hands-Free AG Audio";
+  bt_hf.is_bluetooth = true;
+  bt_hf.is_hands_free = true;
+  bt_hf.is_connected = true;
+  bt_hf.enabled = false;
+  engine.upsert_endpoint_config(bt_hf);
+
+  auto diag = engine.get_diagnostics();
+  assert(diag.endpoints.size() == 3);
+  assert(diag.endpoints[1].is_bluetooth == true);
+  assert(diag.endpoints[1].is_hands_free == false);
+  assert(diag.endpoints[1].is_connected == true);
+  assert(diag.endpoints[2].is_bluetooth == true);
+  assert(diag.endpoints[2].is_hands_free == true);
+
+  // Simulate BT speaker turning off (disconnect) while preserving user config
+  bt_a2dp.is_connected = false;
+  engine.upsert_endpoint_config(bt_a2dp);
+  engine.update_endpoint_runtime("bt-jbl", EndpointState::Disconnected, fmt, 0.0, 0, 48000, 2000000, 0.0, "Bluetooth device paired/offline");
+
+  diag = engine.get_diagnostics();
+  assert(diag.endpoints[1].state == EndpointState::Disconnected);
+  assert(diag.endpoints[1].is_connected == false);
+  // Pulling audio for a disconnected device must safely output silence without crashing
+  std::vector<float> out(480 * 2, 1.0f);
+  bool silent = false;
+  engine.pull_endpoint_audio("bt-jbl", 480, 0.01, reinterpret_cast<uint8_t*>(out.data()), fmt, &silent);
+  assert(silent == true);
+}
+
 }  // namespace
 
 int main() {
@@ -428,6 +490,7 @@ int main() {
   test_acoustic_calibration_cross_correlation();
   test_studio_transport_karaoke_and_pitch();
   test_bluetooth_stall_recovery();
+  test_bluetooth_hotplug_discovery_and_safeguards();
   std::printf("ALL AUDIO ENGINE TESTS PASSED!\n");
   return 0;
 }
