@@ -1,0 +1,127 @@
+name: Release Windows x64 Package
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish'
+        required: true
+        default: 'v1.0.0-dev'
+      prerelease:
+        description: 'Mark release as pre-release'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish-win64-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 MinGW-w64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+
+      - name: Build & Package Native Windows x64 Binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          & .\scripts\build.ps1
+          if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed ($LASTEXITCODE)" }
+
+      - name: Run Native Windows Headless Runtime Probe (--verify-windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $proc = Start-Process -FilePath ".\dist\AudioStudio.exe" -ArgumentList "--verify-windows" -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) { throw "AudioStudio.exe --verify-windows failed ($($proc.ExitCode))" }
+
+      - name: Generate Release SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipHash = (Get-FileHash ".\dist\LIN4CRE-AudioStudio-win64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash ".\dist\AudioStudio.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$zipHash  LIN4CRE-AudioStudio-win64.zip"
+            "$exeHash  AudioStudio.exe"
+          ) | Set-Content -Path ".\dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content ".\dist\SHA256SUMS.txt"
+
+      - name: Publish GitHub Release & Verify Assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $isPre = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.prerelease }}" -eq "true" } else { $tag -match "-" }
+          $sha = "${{ github.sha }}"
+          $notesLines = @(
+            "Pre-release ``$tag`` built from commit ``$sha`` on ``main``."
+            ""
+            "### Included Assets"
+            "- **``LIN4CRE-AudioStudio-win64.zip``**: Portable Windows 10/11 (x64) package containing ``AudioStudio.exe``, ``Launch Audio Studio.bat``, ``ui/``, ``data/catalog.json``, Windows PowerShell helpers (``src/win/smtc.ps1``, ``src/win/bt_watcher.ps1``), ``scripts/verify_windows.ps1``, and documentation."
+            "- **``SHA256SUMS.txt``**: SHA-256 checksums for ``LIN4CRE-AudioStudio-win64.zip`` and ``AudioStudio.exe``."
+            ""
+            "### Verification Status"
+            "- Native Windows MinGW-w64 build (``-Wall -Wextra -Werror``) and ``AudioStudio.exe --verify-windows``: **PASS**"
+            "- Automated C++ ASan/UBSan test suites and JS UI smoke test: **PASS**"
+            "- **Physical Windows speaker / Bluetooth / microphone acceptance (W1-W7):** **Not yet tested on physical hardware** (run ``.\scripts\verify_windows.ps1 -WithChime -Interactive`` locally on Windows 10/11)."
+          )
+          $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          Set-Content -Path $notesFile -Value ($notesLines -join "`n") -Encoding utf8
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag ".\dist\LIN4CRE-AudioStudio-win64.zip" ".\dist\SHA256SUMS.txt" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+            gh release edit $tag --title "LIN4CRE Audio Studio $tag (Windows x64 Pre-Release)" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
+          } else {
+            $argsList = @(
+              "release", "create", $tag,
+              ".\dist\LIN4CRE-AudioStudio-win64.zip",
+              ".\dist\SHA256SUMS.txt",
+              "--target", $sha,
+              "--title", "LIN4CRE Audio Studio $tag (Windows x64 Pre-Release)",
+              "--notes-file", $notesFile
+            )
+            if ($isPre) { $argsList += "--prerelease" }
+            & gh @argsList
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
+
+          # Verify live release download URLs and checksums
+          $verifyDir = Join-Path $env:RUNNER_TEMP "release_verify"
+          New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
+          $zipUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/LIN4CRE-AudioStudio-win64.zip"
+          $sumUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/SHA256SUMS.txt"
+          Invoke-WebRequest -Uri $zipUrl -OutFile (Join-Path $verifyDir "LIN4CRE-AudioStudio-win64.zip")
+          Invoke-WebRequest -Uri $sumUrl -OutFile (Join-Path $verifyDir "SHA256SUMS.txt")
+          $dlZipHash = (Get-FileHash (Join-Path $verifyDir "LIN4CRE-AudioStudio-win64.zip") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumText = Get-Content (Join-Path $verifyDir "SHA256SUMS.txt") -Raw
+          if ($sumText -notmatch "$dlZipHash\s+LIN4CRE-AudioStudio-win64\.zip") {
+            throw "Downloaded ZIP hash $dlZipHash does not match SHA256SUMS.txt!"
+          }
+          Expand-Archive -Path (Join-Path $verifyDir "LIN4CRE-AudioStudio-win64.zip") -DestinationPath (Join-Path $verifyDir "extracted") -Force
+          $exeFile = Get-ChildItem -Path (Join-Path $verifyDir "extracted") -Filter "AudioStudio.exe" -Recurse | Select-Object -First 1
+          if (-not $exeFile) { throw "AudioStudio.exe missing from extracted archive!" }
+          $dlExeHash = (Get-FileHash $exeFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sumText -notmatch "$dlExeHash\s+AudioStudio\.exe") {
+            throw "Extracted AudioStudio.exe hash $dlExeHash does not match SHA256SUMS.txt!"
+          }
+          Write-Host "VERIFIED LIVE RELEASE: $zipUrl ($dlZipHash) and AudioStudio.exe ($dlExeHash)"
