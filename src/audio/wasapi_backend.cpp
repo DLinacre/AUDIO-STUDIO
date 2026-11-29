@@ -124,9 +124,13 @@ AudioFormat parse_waveformat(const WAVEFORMATEX* wf) {
     if (wfe->Samples.wValidBitsPerSample > 0) {
       fmt.valid_bits_per_sample = wfe->Samples.wValidBitsPerSample;
     }
-    if (IsEqualGUID(wfe->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) {
+    static const GUID kSubtypePcm = {
+        0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+    static const GUID kSubtypeIeeeFloat = {
+        0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+    if (IsEqualGUID(wfe->SubFormat, kSubtypeIeeeFloat)) {
       fmt.format = SampleFormat::Float32;
-    } else if (IsEqualGUID(wfe->SubFormat, KSDATAFORMAT_SUBTYPE_PCM)) {
+    } else if (IsEqualGUID(wfe->SubFormat, kSubtypePcm)) {
       if (wf->wBitsPerSample == 16) fmt.format = SampleFormat::Pcm16;
       else if (wf->wBitsPerSample == 24) fmt.format = SampleFormat::Pcm24;
       else if (wf->wBitsPerSample == 32) fmt.format = SampleFormat::Pcm32;
