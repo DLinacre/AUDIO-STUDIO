@@ -17,6 +17,9 @@ struct DeviceDescriptor {
   bool is_bluetooth = false;
   bool is_hands_free = false;
   bool is_active = true;
+  AudioFormat native_format;
+  std::string connection_type;  // "Bluetooth A2DP", "Bluetooth Hands-Free", "Wired / System"
+  std::string state_label;      // "active", "unplugged", "disabled"
 };
 
 #ifdef _WIN32

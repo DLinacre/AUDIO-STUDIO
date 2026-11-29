@@ -845,6 +845,8 @@ EngineDiagnostics AudioEngine::get_diagnostics() const {
     ed.name = s->cfg.name;
     ed.is_primary = (s->cfg.id == active_primary_id_) || s->cfg.is_primary;
     ed.is_bluetooth = s->cfg.is_bluetooth;
+    ed.is_hands_free = s->cfg.is_hands_free;
+    ed.is_connected = s->cfg.is_connected;
     ed.enabled = s->cfg.enabled;
     ed.state = s->state;
     ed.format = s->format;

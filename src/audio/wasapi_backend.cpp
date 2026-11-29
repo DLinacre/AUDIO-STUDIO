@@ -159,10 +159,20 @@ bool contains_ci(const std::string& hay, const char* needle) {
 
 bool is_bluetooth_device(IMMDevice* dev, const std::string& name) {
   std::string enum_name = get_device_prop_string(dev, PKEY_Device_EnumeratorName);
-  if (contains_ci(enum_name, "BTHENUM") || contains_ci(enum_name, "BTH")) return true;
-  if (contains_ci(name, "bluetooth") || contains_ci(name, "airpods") ||
-      contains_ci(name, "buds") || contains_ci(name, "a2dp")) {
+  std::string dev_desc = get_device_prop_string(dev, PKEY_Device_DeviceDesc);
+  std::string iface_name = get_device_prop_string(dev, PKEY_DeviceInterface_FriendlyName);
+  if (contains_ci(enum_name, "BTHENUM") || contains_ci(enum_name, "BTHHFENUM") ||
+      contains_ci(enum_name, "BTHLE") || contains_ci(enum_name, "BTH")) {
     return true;
+  }
+  const std::string combined = name + " " + dev_desc + " " + iface_name;
+  static const char* const kBtHints[] = {
+      "bluetooth", "a2dp", "avrcp", "hands-free", "airpods", "galaxy buds",
+      "pixel buds", "soundcore", "sony wh-", "sony wf-", "jbl ", "bose ",
+      "beats", "marshall", "anker", "wireless stereo"
+  };
+  for (const char* hint : kBtHints) {
+    if (contains_ci(combined, hint)) return true;
   }
   return false;
 }
@@ -760,6 +770,76 @@ struct WasapiBackend::Impl {
     if (SUCCEEDED(co_hr)) CoUninitialize();
   }
 
+  void sync_discovered_devices(const std::vector<DeviceDescriptor>& devs) {
+    auto existing = engine.get_endpoint_configs();
+    std::string primary_id = engine.selected_primary_device();
+
+    bool primary_active = false;
+    std::string default_active_id;
+    for (const auto& d : devs) {
+      if (d.is_capture || !d.is_active) continue;
+      if (d.is_default_render) default_active_id = d.id;
+      if (!primary_id.empty() && d.id == primary_id) primary_active = true;
+    }
+    if (!primary_active && !default_active_id.empty()) {
+      primary_id = default_active_id;
+      engine.set_primary_device(primary_id);
+    }
+
+    // Update or register all discovered active render devices + paired Bluetooth devices
+    for (const auto& d : devs) {
+      if (d.is_capture) continue;
+      OutputEndpointConfig cfg;
+      bool found = false;
+      for (const auto& ex : existing) {
+        if (ex.id == d.id) {
+          cfg = ex;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        cfg.id = d.id;
+        cfg.dsp.bypass = true;  // Always natural flat bypass by default!
+        cfg.dsp.clarity = ClarityPreset::Off;
+        cfg.enabled = d.is_active && (d.id == primary_id);
+        // Sensible initial A2DP latency estimate for newly discovered stereo Bluetooth speakers
+        cfg.bluetooth_latency_ms = (d.is_bluetooth && !d.is_hands_free) ? 140.0 : 0.0;
+      }
+      cfg.name = d.name;
+      cfg.is_primary = (d.id == primary_id);
+      cfg.is_bluetooth = d.is_bluetooth;
+      cfg.is_hands_free = d.is_hands_free;
+      cfg.is_connected = d.is_active;
+      engine.upsert_endpoint_config(cfg);
+
+      if (!d.is_active) {
+        engine.update_endpoint_runtime(d.id, EndpointState::Disconnected, d.native_format,
+                                       0.0, 0, 0, 0, 0.0,
+                                       d.is_bluetooth ? "Bluetooth device paired/offline" : "Device unplugged");
+      } else if (d.native_format.is_valid() && !found) {
+        engine.update_endpoint_runtime(d.id,
+                                       cfg.enabled ? EndpointState::Initializing : EndpointState::Standby,
+                                       d.native_format, 0.0, 0, 0, 0, 0.0, "");
+      }
+    }
+
+    // Mark any previously known endpoints no longer returned as Disconnected
+    for (const auto& ex : existing) {
+      bool seen = false;
+      for (const auto& d : devs) {
+        if (d.id == ex.id) { seen = true; break; }
+      }
+      if (!seen) {
+        OutputEndpointConfig cfg = ex;
+        cfg.is_connected = false;
+        engine.upsert_endpoint_config(cfg);
+        engine.update_endpoint_runtime(ex.id, EndpointState::Disconnected, {},
+                                       0.0, 0, 0, 0, 0.0, "Device disconnected");
+      }
+    }
+  }
+
   void run_supervisor() {
     HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ComPtr<IMMDeviceEnumerator> enumerator;
@@ -773,7 +853,15 @@ struct WasapiBackend::Impl {
       enumerator->RegisterEndpointNotificationCallback(notifier);
     }
 
+    auto last_poll = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     while (running.load()) {
+      auto now = std::chrono::steady_clock::now();
+      bool periodic = (now - last_poll) >= std::chrono::seconds(5);
+      if (device_list_dirty.exchange(false) || periodic) {
+        last_poll = now;
+        auto devs = enumerate_devices_internal();
+        sync_discovered_devices(devs);
+      }
       sync_render_workers();
       Sleep(250);
     }
@@ -783,6 +871,81 @@ struct WasapiBackend::Impl {
     }
     if (notifier) notifier->Release();
     if (SUCCEEDED(co_hr)) CoUninitialize();
+  }
+
+  std::vector<DeviceDescriptor> enumerate_devices_internal() {
+    std::vector<DeviceDescriptor> out;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                   __uuidof(IMMDeviceEnumerator),
+                                   reinterpret_cast<void**>(enumerator.put()))) &&
+        enumerator) {
+      std::string def_render_id;
+      {
+        ComPtr<IMMDevice> def_r;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, def_r.put())) && def_r) {
+          LPWSTR wid = nullptr;
+          if (SUCCEEDED(def_r->GetId(&wid)) && wid) {
+            def_render_id = wide_to_utf8(wid);
+            CoTaskMemFree(wid);
+          }
+        }
+      }
+
+      ComPtr<IMMDeviceCollection> coll;
+      if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE | DEVICE_STATE_UNPLUGGED,
+                                                   coll.put())) &&
+          coll) {
+        UINT count = 0;
+        coll->GetCount(&count);
+        for (UINT i = 0; i < count; ++i) {
+          ComPtr<IMMDevice> dev;
+          if (FAILED(coll->Item(i, dev.put())) || !dev) continue;
+          DWORD st = 0;
+          if (FAILED(dev->GetState(&st))) continue;
+          bool active = (st == DEVICE_STATE_ACTIVE);
+
+          LPWSTR wid = nullptr;
+          std::string id;
+          if (SUCCEEDED(dev->GetId(&wid)) && wid) {
+            id = wide_to_utf8(wid);
+            CoTaskMemFree(wid);
+          }
+          std::string name = get_device_prop_string(dev.ptr, PKEY_Device_FriendlyName);
+          if (name.empty()) name = "Audio Output Device";
+          bool is_bt = is_bluetooth_device(dev.ptr, name);
+          bool is_hf = contains_ci(name, "Hands-Free");
+
+          // Only list unplugged devices if they are Bluetooth (so disconnected paired BT speakers show clearly)
+          if (!active && !is_bt) continue;
+
+          DeviceDescriptor dd;
+          dd.id = id;
+          dd.name = name;
+          dd.is_default_render = active && (!def_render_id.empty() && id == def_render_id);
+          dd.is_bluetooth = is_bt;
+          dd.is_hands_free = is_hf;
+          dd.is_active = active;
+          dd.state_label = active ? "active" : "unplugged";
+          dd.connection_type = is_bt ? (is_hf ? "Bluetooth Hands-Free" : "Bluetooth A2DP") : "Wired / System";
+
+          if (active) {
+            ComPtr<IAudioClient> ac;
+            if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                        reinterpret_cast<void**>(ac.put()))) &&
+                ac) {
+              WAVEFORMATEX* pMix = nullptr;
+              if (SUCCEEDED(ac->GetMixFormat(&pMix)) && pMix) {
+                dd.native_format = parse_waveformat(pMix);
+                CoTaskMemFree(pMix);
+              }
+            }
+          }
+          out.push_back(std::move(dd));
+        }
+      }
+    }
+    return out;
   }
 };
 
@@ -820,54 +983,8 @@ void WasapiBackend::refresh_devices_async() {
 }
 
 std::vector<DeviceDescriptor> WasapiBackend::enumerate_devices() {
-  std::vector<DeviceDescriptor> out;
   HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
-  ComPtr<IMMDeviceEnumerator> enumerator;
-  if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                 __uuidof(IMMDeviceEnumerator),
-                                 reinterpret_cast<void**>(enumerator.put()))) &&
-      enumerator) {
-    std::string def_render_id;
-    {
-      ComPtr<IMMDevice> def_r;
-      if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, def_r.put())) && def_r) {
-        LPWSTR wid = nullptr;
-        if (SUCCEEDED(def_r->GetId(&wid)) && wid) {
-          def_render_id = wide_to_utf8(wid);
-          CoTaskMemFree(wid);
-        }
-      }
-    }
-
-    ComPtr<IMMDeviceCollection> coll;
-    if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, coll.put())) && coll) {
-      UINT count = 0;
-      coll->GetCount(&count);
-      for (UINT i = 0; i < count; ++i) {
-        ComPtr<IMMDevice> dev;
-        if (FAILED(coll->Item(i, dev.put())) || !dev) continue;
-        LPWSTR wid = nullptr;
-        std::string id;
-        if (SUCCEEDED(dev->GetId(&wid)) && wid) {
-          id = wide_to_utf8(wid);
-          CoTaskMemFree(wid);
-        }
-        std::string name = get_device_prop_string(dev.ptr, PKEY_Device_FriendlyName);
-        if (name.empty()) name = "Audio Output Device";
-
-        DeviceDescriptor dd;
-        dd.id = id;
-        dd.name = name;
-        dd.is_default_render = (!def_render_id.empty() && id == def_render_id);
-        dd.is_bluetooth = is_bluetooth_device(dev.ptr, name);
-        dd.is_hands_free = contains_ci(name, "Hands-Free");
-        dd.is_active = true;
-        out.push_back(std::move(dd));
-      }
-    }
-  }
-
+  auto out = impl_->enumerate_devices_internal();
   if (SUCCEEDED(co_hr)) CoUninitialize();
   return out;
 }
