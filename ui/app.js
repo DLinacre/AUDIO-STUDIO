@@ -840,14 +840,37 @@ document.getElementById("railCopilotSendBtn").addEventListener("click", () =>
 
 document.getElementById("copilotEnableChk").addEventListener("change", e =>
   api("POST", "/api/settings", { copilot_enabled: e.target.checked }).then(() => showToast("Copilot preference updated.")));
+document.getElementById("copilotSaveCfgBtn").addEventListener("click", () => {
+  const bk = document.getElementById("copilotBackendSelect").value;
+  const ep = document.getElementById("copilotEndpointInput").value.trim();
+  const mdl = document.getElementById("copilotModelInput").value.trim();
+  api("POST", "/api/settings", {
+    copilot_backend: bk,
+    copilot_endpoint: ep,
+    copilot_model: mdl
+  }).then(() => {
+    showToast("Saved local AI backend settings.");
+    refreshCopilotStatus();
+  }).catch(e => showToast(e.message, true));
+});
 document.getElementById("uiThemeSelect").addEventListener("change", e =>
   api("POST", "/api/settings", { ui_theme: e.target.value }).then(refreshState));
 
-api("GET", "/api/copilot/status").then(d => {
-  document.getElementById("copilotProbeInfo").textContent =
-    `Ollama: ${d.ollama_reachable ? "Connected (" + d.installed_models.join(", ") + ")" : "Not running"} | ` +
-    `Recommended Lightweight: ${d.recommended_lightweight} | Windows Speech: ${d.speech_available ? "Available" : "Windows-only"}`;
-}).catch(() => {});
+function refreshCopilotStatus() {
+  api("GET", "/api/copilot/status").then(d => {
+    const bkSel = document.getElementById("copilotBackendSelect");
+    const epInp = document.getElementById("copilotEndpointInput");
+    const mdlInp = document.getElementById("copilotModelInput");
+    if (bkSel && d.backend) bkSel.value = d.backend;
+    if (epInp && !epInp.matches(":focus") && d.endpoint !== undefined) epInp.value = d.endpoint;
+    if (mdlInp && !mdlInp.matches(":focus") && d.model !== undefined) mdlInp.value = d.model;
+    document.getElementById("copilotProbeInfo").textContent =
+      `Ollama (${d.ollama_endpoint || "127.0.0.1:11434"}): ${d.ollama_reachable ? "Connected (" + (d.installed_models || []).join(", ") + ")" : "Not running"} | ` +
+      `llama.cpp (${d.llama_cpp_endpoint || "127.0.0.1:8080"}): ${d.llama_cpp_reachable ? "Connected" : "Not running"} | ` +
+      `Windows Speech: ${d.speech_available ? "Available" : "Windows-only"}`;
+  }).catch(() => {});
+}
+refreshCopilotStatus();
 
 refreshState();
 scanDevices(false);

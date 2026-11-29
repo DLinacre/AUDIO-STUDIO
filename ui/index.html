@@ -501,6 +501,24 @@
               </label>
             </div>
             <p class="hint" id="copilotProbeInfo">Probing local Ollama / llama.cpp / Windows Speech / Whisper availability...</p>
+            <div class="form-grid" style="margin-bottom:12px;">
+              <label>Local AI Backend
+                <select id="copilotBackendSelect">
+                  <option value="diagnostic_only">Offline Diagnostic Only (Zero Network)</option>
+                  <option value="ollama">Ollama (Local HTTP)</option>
+                  <option value="llama_cpp">llama.cpp server (OpenAI Local HTTP)</option>
+                </select>
+              </label>
+              <label>Local Loopback Endpoint
+                <input type="text" id="copilotEndpointInput" placeholder="http://127.0.0.1:11434" />
+              </label>
+              <label>Model (optional / installed)
+                <input type="text" id="copilotModelInput" placeholder="e.g. qwen3.5:0.8b" />
+              </label>
+              <div style="display:flex; align-items:flex-end;">
+                <button class="btn btn-ghost btn-sm" id="copilotSaveCfgBtn">Save Local AI Config</button>
+              </div>
+            </div>
             <div class="btn-row" style="flex-wrap:wrap; margin-bottom:10px;">
               <button class="btn btn-ghost copilot-q" data-q="Why is my Bluetooth speaker behind the main speaker?">Bluetooth behind?</button>
               <button class="btn btn-ghost copilot-q" data-q="Why does this sound distorted?">Sound distorted?</button>

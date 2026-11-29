@@ -420,6 +420,85 @@ void test_desktop_lyrics_smtc_timing(const std::string& tmp_dir) {
   mgr.stop();
 }
 
+void test_copilot_local_backends_and_security(const std::string& tmp_dir) {
+  std::cout << "-- Testing Priority 5: Local AI Backends (Ollama/llama.cpp/Offline) & Guardrails --\n";
+
+  // 1. Endpoint loopback validator blocks non-loopback / non-http URLs
+  auto ok_o = studio::copilot::parse_local_endpoint("http://127.0.0.1:11435/proxy/", 11434);
+  CHECK(ok_o.valid && ok_o.host == "127.0.0.1" && ok_o.port == 11435 && ok_o.base_path == "/proxy");
+  auto ok_l = studio::copilot::parse_local_endpoint("http://localhost:8081", 8080);
+  CHECK(ok_l.valid && ok_l.host == "localhost" && ok_l.port == 8081);
+  auto bad_remote = studio::copilot::parse_local_endpoint("https://api.example.com/v1", 8080);
+  CHECK(!bad_remote.valid);
+  auto bad_lan = studio::copilot::parse_local_endpoint("http://192.168.1.20:11434", 11434);
+  CHECK(!bad_lan.valid);
+
+  // 2. Ollama & llama.cpp payload/response parsing
+  std::vector<std::string> o_models;
+  CHECK(studio::copilot::parse_ollama_tags_response(R"({"models":[{"name":"qwen3.5:0.8b"},{"name":"llama3.2:1b"}]})", o_models));
+  CHECK(o_models.size() == 2 && o_models[0] == "qwen3.5:0.8b");
+
+  std::string o_reply;
+  CHECK(studio::copilot::parse_ollama_chat_response(R"({"message":{"role":"assistant","content":"Check Bluetooth buffer."}})", o_reply));
+  CHECK(o_reply == "Check Bluetooth buffer.");
+
+  std::vector<std::string> l_models;
+  CHECK(studio::copilot::parse_llama_cpp_models_response(R"({"data":[{"id":"qwen2.5-0.5b-instruct.gguf"}]})", l_models));
+  CHECK(l_models.size() == 1 && l_models[0] == "qwen2.5-0.5b-instruct.gguf");
+
+  std::string l_reply;
+  CHECK(studio::copilot::parse_llama_cpp_chat_response(
+      R"({"choices":[{"index":0,"message":{"role":"assistant","content":"Switch to Studio Transport."}}]})", l_reply));
+  CHECK(l_reply == "Switch to Studio Transport.");
+
+  std::string o_req = studio::copilot::build_ollama_chat_payload("qwen3.5:0.8b", "hello", false);
+  CHECK(o_req.find("\"num_gpu\":0") != std::string::npos);
+  std::string l_req = studio::copilot::build_llama_cpp_chat_payload("local-gguf", "hello");
+  CHECK(l_req.find("\"model\":\"local-gguf\"") != std::string::npos);
+
+  // 3. Offline diagnostic_only & clean fallback
+  studio::audio::AudioEngine engine;
+  studio::audio::OutputEndpointConfig ep;
+  ep.id = "bt-99";
+  ep.name = "Hallway BT";
+  ep.enabled = true;
+  ep.is_bluetooth = true;
+  ep.bluetooth_latency_ms = 140.0;
+  engine.upsert_endpoint_config(ep);
+
+  studio::library::MusicLibrary lib(tmp_dir + "/copilot_lib");
+  auto s = lib.get_settings();
+  s.copilot_enabled = true;
+  s.copilot_backend = "diagnostic_only";
+  auto det = studio::copilot::ask_copilot("Why is my Bluetooth speaker behind?", engine.get_diagnostics(), {}, s);
+  CHECK(!det.used_local_llm && det.model_used == "deterministic-diagnostics");
+  CHECK(det.answer.find("Hallway BT") != std::string::npos);
+
+  // Fallback when llama_cpp unreachable
+  s.copilot_backend = "llama_cpp";
+  s.copilot_endpoint = "http://127.0.0.1:8089";
+  auto fb = studio::copilot::ask_copilot("Why is my Bluetooth speaker behind?", engine.get_diagnostics(), {}, s);
+  CHECK(!fb.used_local_llm);
+  CHECK(fb.answer.find("127.0.0.1:8089") != std::string::npos);
+
+  // 4. Server settings reject remote AI endpoint & non-whitelisted repairs
+  studio::server::StudioServer srv(engine, lib, fs::current_path().string() + "/ui");
+  std::string host = "127.0.0.1:" + std::to_string(srv.port() ? srv.port() : 45000);
+  studio::server::HttpRequest ok_cfg{"POST", "/api/settings", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                     R"({"copilot_backend":"llama_cpp","copilot_endpoint":"http://127.0.0.1:8081","copilot_model":"qwen.gguf"})"};
+  CHECK(srv.handle_http_request(ok_cfg).status == 200);
+  CHECK(lib.get_settings().copilot_backend == "llama_cpp");
+  CHECK(lib.get_settings().copilot_endpoint == "http://127.0.0.1:8081");
+
+  studio::server::HttpRequest bad_cfg{"POST", "/api/settings", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                      R"({"copilot_backend":"ollama","copilot_endpoint":"https://cloud.example.com"})"};
+  CHECK(srv.handle_http_request(bad_cfg).status == 400);
+
+  studio::server::HttpRequest bad_rep{"POST", "/api/copilot/apply", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                      R"({"action_id":"run_powershell"})"};
+  CHECK(srv.handle_http_request(bad_rep).status == 400);
+}
+
 }  // namespace
 
 int main() {
@@ -432,6 +511,7 @@ int main() {
   test_library_and_path_security(tmp_dir);
   test_server_security_and_api(tmp_dir);
   test_desktop_lyrics_smtc_timing(tmp_dir);
+  test_copilot_local_backends_and_security(tmp_dir);
 
   fs::remove_all(tmp_dir, ec);
   if (g_failures > 0) {

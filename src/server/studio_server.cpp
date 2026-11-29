@@ -605,7 +605,10 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "\"media_follow_mode\":\"" << studio::library::json_escape(settings.media_follow_mode) << "\","
        << "\"font_scale\":" << settings.font_scale << ","
        << "\"theme_index\":" << settings.theme_index << ","
-       << "\"copilot_enabled\":" << (settings.copilot_enabled ? "true" : "false")
+       << "\"copilot_enabled\":" << (settings.copilot_enabled ? "true" : "false") << ","
+       << "\"copilot_backend\":\"" << studio::library::json_escape(settings.copilot_backend) << "\","
+       << "\"copilot_endpoint\":\"" << studio::library::json_escape(settings.copilot_endpoint) << "\","
+       << "\"copilot_model\":\"" << studio::library::json_escape(settings.copilot_model) << "\""
        << "}}";
     return json_resp(200, os.str());
   }
@@ -1228,11 +1231,17 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
 
   // 8. Copilot & Settings
   if (req.method == "GET" && req.path == "/api/copilot/status") {
-    auto disc = studio::copilot::probe_local_ai(library_.get_settings());
+    auto s = library_.get_settings();
+    auto disc = studio::copilot::probe_local_ai(s);
     std::ostringstream os;
     os << "{\"ok\":true,"
+       << "\"backend\":\"" << studio::library::json_escape(s.copilot_backend) << "\","
+       << "\"endpoint\":\"" << studio::library::json_escape(s.copilot_endpoint) << "\","
+       << "\"model\":\"" << studio::library::json_escape(s.copilot_model) << "\","
        << "\"ollama_reachable\":" << (disc.ollama_reachable ? "true" : "false") << ","
+       << "\"ollama_endpoint\":\"" << studio::library::json_escape(disc.ollama_endpoint) << "\","
        << "\"llama_cpp_reachable\":" << (disc.llama_cpp_reachable ? "true" : "false") << ","
+       << "\"llama_cpp_endpoint\":\"" << studio::library::json_escape(disc.llama_cpp_endpoint) << "\","
        << "\"recommended_lightweight\":\"" << studio::library::json_escape(disc.recommended_lightweight_model) << "\","
        << "\"recommended_alt\":\"" << studio::library::json_escape(disc.recommended_alt_model) << "\","
        << "\"whisper_configured\":" << (disc.whisper_configured ? "true" : "false") << ","
@@ -1241,6 +1250,11 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     for (size_t i = 0; i < disc.installed_models.size(); ++i) {
       if (i > 0) os << ",";
       os << "\"" << studio::library::json_escape(disc.installed_models[i]) << "\"";
+    }
+    os << "],\"llama_cpp_models\":[";
+    for (size_t i = 0; i < disc.llama_cpp_models.size(); ++i) {
+      if (i > 0) os << ",";
+      os << "\"" << studio::library::json_escape(disc.llama_cpp_models[i]) << "\"";
     }
     os << "]}";
     return json_resp(200, os.str());
@@ -1295,7 +1309,25 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     auto s = library_.get_settings();
     if (!body_json.get_str("ui_theme").empty()) s.ui_theme = body_json.get_str("ui_theme");
     if (const auto* v = body_json.find("copilot_enabled")) s.copilot_enabled = v->b;
-    if (!body_json.get_str("copilot_model").empty()) s.copilot_model = body_json.get_str("copilot_model");
+    if (body_json.find("copilot_backend")) {
+      std::string bk = body_json.get_str("copilot_backend");
+      if (bk != "ollama" && bk != "llama_cpp" && bk != "diagnostic_only") {
+        return json_error(400, "copilot_backend must be 'diagnostic_only', 'ollama', or 'llama_cpp'.");
+      }
+      s.copilot_backend = bk;
+    }
+    if (body_json.find("copilot_endpoint")) {
+      std::string ep_url = ytl::trim(body_json.get_str("copilot_endpoint"));
+      if (!ep_url.empty()) {
+        uint16_t def_port = (s.copilot_backend == "llama_cpp") ? 8080 : 11434;
+        auto parsed = studio::copilot::parse_local_endpoint(ep_url, def_port);
+        if (!parsed.valid) return json_error(400, parsed.error);
+        s.copilot_endpoint = parsed.normalized_url;
+      } else {
+        s.copilot_endpoint.clear();
+      }
+    }
+    if (body_json.find("copilot_model")) s.copilot_model = ytl::trim(body_json.get_str("copilot_model"));
     if (const auto* v = body_json.find("copilot_use_gpu")) s.copilot_use_gpu = v->b;
     if (const auto* v = body_json.find("copilot_speech_enabled")) s.copilot_speech_enabled = v->b;
     if (const auto* v = body_json.find("global_bypass_dsp")) s.global_bypass_dsp = v->b;

@@ -3,6 +3,7 @@
 #include "../audio/engine.h"
 #include "../library/library.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,8 @@ struct LocalAiDiscovery {
   std::string ollama_endpoint;
   std::vector<std::string> installed_models;
   bool llama_cpp_reachable = false;
+  std::string llama_cpp_endpoint;
+  std::vector<std::string> llama_cpp_models;
   std::string recommended_lightweight_model = "qwen3.5:0.8b (Q4_K_M ~533 MB)";
   std::string recommended_alt_model = "qwen3:1.7b (Q4_K_M)";
   bool whisper_configured = false;
@@ -45,6 +48,35 @@ struct LyricsContextInfo {
   std::string desktop_phase;    // e.g. "attached", "failed"
   std::string desktop_detail;
 };
+
+struct ParsedLocalEndpoint {
+  bool valid = false;
+  std::string host;
+  uint16_t port = 0;
+  std::string base_path;  // empty or "/prefix" without trailing slash
+  std::string normalized_url;
+  std::string error;
+};
+
+// Validates that an AI backend endpoint is strictly local loopback HTTP
+// (http://127.0.0.1:<port> or http://localhost:<port>) so diagnostic data
+// never leaves the user's machine.
+ParsedLocalEndpoint parse_local_endpoint(const std::string& url, uint16_t default_port);
+
+// Portable request/response builders & parsers (unit-tested on all platforms).
+std::string build_grounded_prompt(const std::string& question,
+                                  const std::string& diagnostic_summary);
+std::string build_ollama_chat_payload(const std::string& model,
+                                      const std::string& prompt,
+                                      bool use_gpu);
+std::string build_llama_cpp_chat_payload(const std::string& model,
+                                         const std::string& prompt);
+bool parse_ollama_tags_response(const std::string& body,
+                                std::vector<std::string>& models_out);
+bool parse_ollama_chat_response(const std::string& body, std::string& content_out);
+bool parse_llama_cpp_models_response(const std::string& body,
+                                     std::vector<std::string>& models_out);
+bool parse_llama_cpp_chat_response(const std::string& body, std::string& content_out);
 
 // Pure deterministic diagnostic analyzer (works 100% offline with zero LLM).
 // Evaluates genuine EngineDiagnostics + LyricsContextInfo and produces grounded
