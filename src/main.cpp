@@ -210,7 +210,9 @@ int main(int argc, char** argv) {
 
 #ifdef _WIN32
   if (headless || verify_windows) {
-    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+    HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD ftype = (h_out && h_out != INVALID_HANDLE_VALUE) ? GetFileType(h_out) : FILE_TYPE_UNKNOWN;
+    if (ftype == FILE_TYPE_UNKNOWN && AttachConsole(ATTACH_PARENT_PROCESS)) {
       std::freopen("CONOUT$", "w", stdout);
       std::freopen("CONOUT$", "w", stderr);
     }
