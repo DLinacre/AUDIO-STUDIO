@@ -20,6 +20,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dbt.h>
 #include <shellapi.h>
 #endif
 
@@ -221,6 +222,7 @@ int main(int argc, char** argv) {
   std::string ui_dir = find_asset_path(exe_dir, "ui");
   std::string catalog_path = find_asset_path(exe_dir, "data/catalog.json");
   std::string smtc_path = find_asset_path(exe_dir, "src/win/smtc.ps1");
+  std::string bt_watcher_path = find_asset_path(exe_dir, "src/win/bt_watcher.ps1");
 
   studio::library::MusicLibrary library(data_dir, catalog_path);
   library.load();
@@ -240,7 +242,7 @@ int main(int argc, char** argv) {
   engine.set_master_volume(settings.master_volume, false);
 
 #ifdef _WIN32
-  studio::audio::WasapiBackend wasapi(engine);
+  studio::audio::WasapiBackend wasapi(engine, bt_watcher_path);
   auto devs = wasapi.enumerate_devices();
   std::string primary_id = settings.primary_device_id;
   if (primary_id.empty()) {
@@ -257,14 +259,19 @@ int main(int argc, char** argv) {
     cfg.enabled = d.is_active && (d.id == primary_id);
     cfg.is_bluetooth = d.is_bluetooth;
     cfg.is_hands_free = d.is_hands_free;
+    cfg.bt_profile_label = d.bt_profile_label;
+    cfg.container_id = d.container_id;
+    cfg.aep_id = d.aep_id;
     cfg.is_connected = d.is_active;
-    cfg.bluetooth_latency_ms = (d.is_bluetooth && !d.is_hands_free) ? 140.0 : 0.0;
+    cfg.bluetooth_latency_ms = 0.0;
+    cfg.bt_latency_source = "none";
     cfg.dsp.bypass = true;  // Natural sound default!
     cfg.dsp.clarity = studio::audio::ClarityPreset::Off;
     for (const auto& saved : settings.endpoints) {
       if (saved.id == d.id) {
         cfg.enabled = saved.enabled;
         cfg.bluetooth_latency_ms = saved.bluetooth_latency_ms;
+        cfg.bt_latency_source = (saved.bluetooth_latency_ms > 0.0) ? "user" : "none";
         cfg.user_offset_ms = saved.user_offset_ms;
         cfg.dsp.volume = saved.volume;
         cfg.dsp.muted = saved.muted;
@@ -302,6 +309,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
   bridge.refresh_audio_endpoints = [&wasapi]() { wasapi.refresh_devices_async(); };
   bridge.enumerate_devices = [&wasapi]() { return wasapi.enumerate_devices(); };
+  bridge.get_bluetooth_snapshot = [&wasapi]() { return wasapi.bluetooth_snapshot(); };
 #endif
 
   studio::server::StudioServer server(engine, library, ui_dir, bridge);
@@ -322,6 +330,7 @@ int main(int argc, char** argv) {
     }
 
     auto diag = engine.get_diagnostics();
+    auto bt_snap = wasapi.bluetooth_snapshot();
     auto lyr = desktop.get_context();
     auto ai = studio::copilot::probe_local_ai(library.get_settings());
 
@@ -350,6 +359,8 @@ int main(int argc, char** argv) {
         << "  localhost_http_server     : " << server_st << " (" << server.base_url() << ")\n"
         << "  wasapi_render_enumeration : " << enum_st << " (" << render_count << " render, " << bt_count << " Bluetooth)\n"
         << "  wasapi_capture_enumeration: " << cap_enum_st << " (" << capture_count << " microphones)\n"
+        << "  bluetooth_adapter_probe   : " << studio::audio::adapter_state_name(bt_snap.adapter_state)
+        << " (" << bt_snap.peripherals.size() << " WinRT AEP peripherals)\n"
         << "  desktop_wallpaper_workerw : " << desktop_st << " (" << lyr.desktop_phase << ": " << lyr.desktop_detail << ")\n"
         << "  local_ollama_probe        : " << ollama_st << " (" << ai.ollama_endpoint << ")\n"
         << "  local_llama_cpp_probe     : " << llama_st << " (" << ai.llama_cpp_endpoint << ")\n"
@@ -437,8 +448,13 @@ int main(int argc, char** argv) {
     wc.lpszClassName = L"LIN4CRE_AudioStudio_TrayHost";
     RegisterClassExW(&wc);
 
-    HWND tray_hwnd = CreateWindowExW(0, wc.lpszClassName, L"LIN4CRE Audio Studio",
-                                     0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    // Must be a hidden top-level window (NOT HWND_MESSAGE) so top-level broadcasts
+    // WM_DEVICECHANGE and WM_POWERBROADCAST deliver reliably on Windows 10/11!
+    HWND tray_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                     wc.lpszClassName, L"LIN4CRE Audio Studio",
+                                     WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+    HDEVNOTIFY dev_notify_audio = nullptr;
+    HDEVNOTIFY dev_notify_bth = nullptr;
     if (tray_hwnd) {
       SetWindowLongPtrW(tray_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&tray));
       tray.nid.cbSize = sizeof(tray.nid);
@@ -450,6 +466,16 @@ int main(int argc, char** argv) {
       if (!tray.nid.hIcon) tray.nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
       lstrcpynW(tray.nid.szTip, L"LIN4CRE Audio Studio", ARRAYSIZE(tray.nid.szTip));
       Shell_NotifyIconW(NIM_ADD, &tray.nid);
+
+      static const GUID kAudioIface = {0x6994ad04, 0x93ef, 0x11d0, {0xa3, 0xcc, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96}};
+      static const GUID kBthPortIface = {0x0850302a, 0xb344, 0x4fda, {0x9b, 0xe9, 0x90, 0x57, 0x6b, 0x8d, 0x46, 0xf0}};
+      DEV_BROADCAST_DEVICEINTERFACE_W dbi{};
+      dbi.dbcc_size = sizeof(dbi);
+      dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+      dbi.dbcc_classguid = kAudioIface;
+      dev_notify_audio = RegisterDeviceNotificationW(tray_hwnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
+      dbi.dbcc_classguid = kBthPortIface;
+      dev_notify_bth = RegisterDeviceNotificationW(tray_hwnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
     }
 
     launch_studio_window(server.authorized_ui_url());
@@ -460,6 +486,8 @@ int main(int argc, char** argv) {
       DispatchMessageW(&msg);
     }
 
+    if (dev_notify_audio) UnregisterDeviceNotification(dev_notify_audio);
+    if (dev_notify_bth) UnregisterDeviceNotification(dev_notify_bth);
     if (tray_hwnd) {
       Shell_NotifyIconW(NIM_DELETE, &tray.nid);
       DestroyWindow(tray_hwnd);

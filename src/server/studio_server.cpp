@@ -1,6 +1,8 @@
 #include "studio_server.h"
+#include "../../third_party/dr_libs/dr_wav.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +18,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <winhttp.h>
+#include <bcrypt.h>
 using sock_t = SOCKET;
 static constexpr sock_t kInvalidSock = INVALID_SOCKET;
 static void close_sock(sock_t s) { closesocket(s); }
@@ -38,17 +41,93 @@ namespace {
 constexpr size_t kMaxRequestBytes = 2 * 1024 * 1024;  // 2 MB strict body limit
 
 std::string generate_random_hex_token() {
-  std::random_device rd;
-  std::mt19937_64 rng(
-      (static_cast<uint64_t>(rd()) << 32) ^
-      static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
-  uint64_t a = rng();
-  uint64_t b = rng();
-  char buf[33];
-  std::snprintf(buf, sizeof(buf), "%016llx%016llx",
-                static_cast<unsigned long long>(a),
-                static_cast<unsigned long long>(b));
-  return buf;
+  std::array<unsigned char, 32> bytes{};
+  bool ok = false;
+#ifdef _WIN32
+  if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()),
+                      BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
+    ok = true;
+  }
+#else
+  std::ifstream urnd("/dev/urandom", std::ios::binary);
+  if (urnd && urnd.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+    ok = true;
+  }
+#endif
+  if (!ok) {
+    std::random_device rd;
+    for (size_t i = 0; i < bytes.size(); i += 4) {
+      uint32_t v = rd();
+      bytes[i] = static_cast<unsigned char>(v & 0xFF);
+      bytes[i + 1] = static_cast<unsigned char>((v >> 8) & 0xFF);
+      bytes[i + 2] = static_cast<unsigned char>((v >> 16) & 0xFF);
+      bytes[i + 3] = static_cast<unsigned char>((v >> 24) & 0xFF);
+    }
+  }
+  static const char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (unsigned char b : bytes) {
+    out.push_back(kHex[(b >> 4) & 0x0F]);
+    out.push_back(kHex[b & 0x0F]);
+  }
+  return out;
+}
+
+void append_calibration_json(std::ostringstream& os, const studio::audio::CalibrationStatus& cal) {
+  os << "{"
+     << "\"state\":\"" << studio::audio::calibration_state_name(cal.state) << "\","
+     << "\"phase\":\"" << studio::audio::calibration_phase_name(cal.phase) << "\","
+     << "\"reference_endpoint_id\":\"" << studio::library::json_escape(cal.reference_endpoint_id) << "\","
+     << "\"target_endpoint_id\":\"" << studio::library::json_escape(cal.target_endpoint_id) << "\","
+     << "\"mic_device_id\":\"" << studio::library::json_escape(cal.mic_device_id) << "\","
+     << "\"mic_ready\":" << (cal.mic_ready ? "true" : "false") << ","
+     << "\"valid\":" << (cal.valid ? "true" : "false") << ","
+     << "\"delay_ms\":" << cal.delay_ms << ","
+     << "\"reference_arrival_ms\":" << cal.reference_arrival_ms << ","
+     << "\"target_arrival_ms\":" << cal.target_arrival_ms << ","
+     << "\"reference_correlation\":" << cal.reference_correlation << ","
+     << "\"target_correlation\":" << cal.target_correlation << ","
+     << "\"peak_correlation\":" << cal.peak_correlation << ","
+     << "\"recommended_delay_endpoint_id\":\"" << studio::library::json_escape(cal.recommended_delay_endpoint_id) << "\","
+     << "\"recommended_delay_ms\":" << cal.recommended_delay_ms << ","
+     << "\"applied\":" << (cal.applied ? "true" : "false") << ","
+     << "\"can_undo\":" << (cal.can_undo ? "true" : "false") << ","
+     << "\"message\":\"" << studio::library::json_escape(cal.message) << "\""
+     << "}";
+}
+
+void append_bt_peripherals_json(std::ostringstream& os, const studio::audio::BluetoothSnapshot& bt) {
+  os << "[";
+  for (size_t i = 0; i < bt.peripherals.size(); ++i) {
+    const auto& p = bt.peripherals[i];
+    if (i > 0) os << ",";
+    os << "{"
+       << "\"aep_id\":\"" << studio::library::json_escape(p.aep_id) << "\","
+       << "\"name\":\"" << studio::library::json_escape(p.name) << "\","
+       << "\"container_id\":\"" << studio::library::json_escape(p.container_id) << "\","
+       << "\"address\":\"" << studio::library::json_escape(p.address) << "\","
+       << "\"category\":\"" << studio::library::json_escape(p.category) << "\","
+       << "\"is_connected\":" << (p.known_connected ? (p.is_connected ? "true" : "false") : "null") << ","
+       << "\"is_paired\":" << (p.known_paired ? (p.is_paired ? "true" : "false") : "null") << ","
+       << "\"is_present\":" << (p.known_present ? (p.is_present ? "true" : "false") : "null") << ","
+       << "\"link_state\":\"" << studio::audio::bt_link_state_name(p.link_state) << "\","
+       << "\"kind\":\"" << studio::audio::bt_device_kind_name(p.kind) << "\","
+       << "\"profile\":\"" << studio::audio::bt_profile_name(p.profile) << "\","
+       << "\"profile_label\":\"" << studio::library::json_escape(studio::audio::bt_profile_label(p.profile)) << "\","
+       << "\"render_endpoint_ids\":[";
+    for (size_t j = 0; j < p.render_endpoint_ids.size(); ++j) {
+      if (j > 0) os << ",";
+      os << "\"" << studio::library::json_escape(p.render_endpoint_ids[j]) << "\"";
+    }
+    os << "],\"capture_endpoint_ids\":[";
+    for (size_t j = 0; j < p.capture_endpoint_ids.size(); ++j) {
+      if (j > 0) os << ",";
+      os << "\"" << studio::library::json_escape(p.capture_endpoint_ids[j]) << "\"";
+    }
+    os << "]}";
+  }
+  os << "]";
 }
 
 std::string url_decode(const std::string& in) {
@@ -553,11 +632,49 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     auto settings = library_.get_settings();
     studio::copilot::LyricsContextInfo lyr;
     if (bridge_.get_context) lyr = bridge_.get_context();
+    studio::audio::BluetoothSnapshot bt_snap;
+    if (bridge_.get_bluetooth_snapshot) bt_snap = bridge_.get_bluetooth_snapshot();
+
+    // Compute canonical engine system status from enabled active render endpoints
+    size_t active_enabled_count = 0;
+    bool any_recovering = false;
+    bool any_disconnected = false;
+    bool any_endpoint_error = false;
+    for (const auto& ep : diag.endpoints) {
+      if (ep.enabled && ep.state == studio::audio::EndpointState::Active) {
+        ++active_enabled_count;
+      }
+      if (ep.enabled && ep.state == studio::audio::EndpointState::Recovering) any_recovering = true;
+      if (ep.enabled && ep.state == studio::audio::EndpointState::Disconnected) any_disconnected = true;
+      if (ep.enabled && ep.state == studio::audio::EndpointState::Error) any_endpoint_error = true;
+    }
+
+    std::string sys_code = "all_operational";
+    std::string sys_label = "All systems operational";
+    if (diag.paused) {
+      sys_code = "engine_paused";
+      sys_label = "Engine paused";
+    } else if ((diag.engine_errors > 0 && active_enabled_count == 0) || any_endpoint_error) {
+      sys_code = "audio_error";
+      sys_label = "Audio error";
+    } else if (any_recovering) {
+      sys_code = "recovering";
+      sys_label = "Recovering";
+    } else if (any_disconnected) {
+      sys_code = "device_disconnected";
+      sys_label = "Device disconnected";
+    } else if (active_enabled_count == 0) {
+      sys_code = "no_active_output";
+      sys_label = "No active output";
+    }
 
     std::ostringstream os;
     os << "{\"ok\":true,"
        << "\"mode\":\"" << (diag.mode == studio::audio::EngineMode::LoopbackMirror ? "loopback" : "studio_transport") << "\","
        << "\"paused\":" << (diag.paused ? "true" : "false") << ","
+       << "\"system_status\":\"" << sys_code << "\","
+       << "\"system_status_label\":\"" << sys_label << "\","
+       << "\"active_output_count\":" << active_enabled_count << ","
        << "\"sample_rate\":" << diag.sample_rate << ","
        << "\"primary_device_id\":\"" << studio::library::json_escape(diag.primary_device_id) << "\","
        << "\"primary_device_name\":\"" << studio::library::json_escape(diag.primary_device_name) << "\","
@@ -571,6 +688,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "\"mic_pitch_hz\":" << diag.mic_pitch.frequency_hz << ","
        << "\"mic_note\":\"" << studio::library::json_escape(diag.mic_pitch.note_name) << "\","
        << "\"recording\":" << (diag.recording_active ? "true" : "false") << ","
+       << "\"recording_dropped_frames\":" << diag.recording_dropped_frames << ","
        << "\"transport_playing\":" << (diag.transport_playing ? "true" : "false") << ","
        << "\"transport_pos_ms\":" << diag.transport_pos_ms << ","
        << "\"transport_duration_ms\":" << diag.transport_duration_ms << ","
@@ -580,7 +698,11 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "\"instrumental_loaded\":" << (diag.transport_loaded ? "true" : "false") << ","
        << "\"engine_errors\":" << diag.engine_errors << ","
        << "\"last_engine_error\":\"" << studio::library::json_escape(diag.last_engine_error) << "\","
-       << "\"endpoints\":[";
+       << "\"bluetooth_adapter\":\"" << studio::audio::adapter_state_name(bt_snap.adapter_state) << "\","
+       << "\"bluetooth_adapter_detail\":\"" << studio::library::json_escape(bt_snap.adapter_detail) << "\","
+       << "\"bluetooth_peripherals\":";
+    append_bt_peripherals_json(os, bt_snap);
+    os << ",\"endpoints\":[";
     for (size_t i = 0; i < diag.endpoints.size(); ++i) {
       const auto& ep = diag.endpoints[i];
       if (i > 0) os << ",";
@@ -591,6 +713,9 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
          << "\"is_primary\":" << (ep.is_primary ? "true" : "false") << ","
          << "\"is_bluetooth\":" << (ep.is_bluetooth ? "true" : "false") << ","
          << "\"is_hands_free\":" << (ep.is_hands_free ? "true" : "false") << ","
+         << "\"bt_profile_label\":\"" << studio::library::json_escape(ep.bt_profile_label) << "\","
+         << "\"container_id\":\"" << studio::library::json_escape(ep.container_id) << "\","
+         << "\"aep_id\":\"" << studio::library::json_escape(ep.aep_id) << "\","
          << "\"is_connected\":" << (ep.is_connected ? "true" : "false") << ","
          << "\"state\":\"" << studio::audio::endpoint_state_name(ep.state) << "\","
          << "\"format\":\"" << studio::audio::sample_format_name(ep.format.format) << "\","
@@ -603,8 +728,13 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
          << "\"overruns\":" << ep.overruns << ","
          << "\"recovery_events\":" << ep.recovery_events << ","
          << "\"endpoint_latency_ms\":" << ep.latency.endpoint_latency_ms << ","
+         << "\"hardware_latency_ms\":" << ep.latency.hardware_latency_ms << ","
          << "\"bluetooth_latency_ms\":" << ep.latency.bluetooth_latency_ms << ","
+         << "\"bt_latency_source\":\"" << studio::library::json_escape(ep.latency.bt_latency_source) << "\","
          << "\"user_offset_ms\":" << ep.latency.user_offset_ms << ","
+         << "\"measured_delay_valid\":" << (ep.latency.measured_delay_valid ? "true" : "false") << ","
+         << "\"measured_relative_delay_ms\":" << ep.latency.measured_relative_delay_ms << ","
+         << "\"measured_reference_id\":\"" << studio::library::json_escape(ep.latency.measured_reference_id) << "\","
          << "\"total_delay_ms\":" << (ep.latency.total_pipeline_ms() + ep.latency.user_offset_ms) << ","
          << "\"applied_delay_ms\":" << ep.buffer_depth_ms << ","
          << "\"last_error\":\"" << studio::library::json_escape(ep.last_error) << "\""
@@ -616,15 +746,9 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
       os << spec[i];
     }
     auto cal = engine_.get_calibration_status();
-    os << "],\"calibration\":{"
-       << "\"state\":\"" << studio::audio::calibration_state_name(cal.state) << "\","
-       << "\"target_endpoint_id\":\"" << studio::library::json_escape(cal.target_endpoint_id) << "\","
-       << "\"mic_device_id\":\"" << studio::library::json_escape(cal.mic_device_id) << "\","
-       << "\"valid\":" << (cal.valid ? "true" : "false") << ","
-       << "\"delay_ms\":" << cal.delay_ms << ","
-       << "\"peak_correlation\":" << cal.peak_correlation << ","
-       << "\"message\":\"" << studio::library::json_escape(cal.message) << "\""
-       << "},\"lyrics\":{"
+    os << "],\"calibration\":";
+    append_calibration_json(os, cal);
+    os << ",\"lyrics\":{"
        << "\"track_title\":\"" << studio::library::json_escape(lyr.track_title) << "\","
        << "\"track_artist\":\"" << studio::library::json_escape(lyr.track_artist) << "\","
        << "\"state\":\"" << studio::library::json_escape(lyr.lyrics_state) << "\","
@@ -661,14 +785,32 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
       devs = bridge_.enumerate_devices();
     } else {
       for (const auto& ep : engine_.get_endpoint_configs()) {
-        devs.push_back({ep.id, ep.name, ep.is_primary, false, false, ep.is_bluetooth,
-                        ep.is_hands_free, ep.is_connected, {},
-                        ep.is_bluetooth ? (ep.is_hands_free ? "Bluetooth Hands-Free" : "Bluetooth A2DP") : "Wired / System",
-                        ep.is_connected ? "active" : "unplugged"});
+        studio::audio::DeviceDescriptor dd;
+        dd.id = ep.id;
+        dd.name = ep.name;
+        dd.is_default_render = ep.is_primary;
+        dd.is_bluetooth = ep.is_bluetooth;
+        dd.is_hands_free = ep.is_hands_free;
+        dd.is_active = ep.is_connected;
+        dd.bt_profile_label = ep.bt_profile_label;
+        dd.container_id = ep.container_id;
+        dd.aep_id = ep.aep_id;
+        dd.connection_type = ep.is_bluetooth
+                                 ? (!ep.bt_profile_label.empty() ? ep.bt_profile_label : "Bluetooth Audio — Profile Unknown")
+                                 : "Wired / System";
+        dd.state_label = ep.is_connected ? "active" : "unplugged";
+        devs.push_back(std::move(dd));
       }
     }
+    studio::audio::BluetoothSnapshot bt_snap;
+    if (bridge_.get_bluetooth_snapshot) bt_snap = bridge_.get_bluetooth_snapshot();
     std::ostringstream os;
-    os << "{\"ok\":true,\"devices\":[";
+    os << "{\"ok\":true,"
+       << "\"bluetooth_adapter\":\"" << studio::audio::adapter_state_name(bt_snap.adapter_state) << "\","
+       << "\"bluetooth_adapter_detail\":\"" << studio::library::json_escape(bt_snap.adapter_detail) << "\","
+       << "\"bluetooth_peripherals\":";
+    append_bt_peripherals_json(os, bt_snap);
+    os << ",\"devices\":[";
     for (size_t i = 0; i < devs.size(); ++i) {
       if (i > 0) os << ",";
       os << "{\"id\":\"" << studio::library::json_escape(devs[i].id) << "\","
@@ -676,6 +818,10 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
          << "\"is_default\":" << (devs[i].is_default_render ? "true" : "false") << ","
          << "\"is_bluetooth\":" << (devs[i].is_bluetooth ? "true" : "false") << ","
          << "\"is_hands_free\":" << (devs[i].is_hands_free ? "true" : "false") << ","
+         << "\"bt_profile\":\"" << studio::audio::bt_profile_name(devs[i].bt_profile) << "\","
+         << "\"bt_profile_label\":\"" << studio::library::json_escape(devs[i].bt_profile_label) << "\","
+         << "\"container_id\":\"" << studio::library::json_escape(devs[i].container_id) << "\","
+         << "\"aep_id\":\"" << studio::library::json_escape(devs[i].aep_id) << "\","
          << "\"is_active\":" << (devs[i].is_active ? "true" : "false") << ","
          << "\"is_capture\":" << (devs[i].is_capture ? "true" : "false") << ","
          << "\"connection_type\":\"" << studio::library::json_escape(devs[i].connection_type) << "\","
@@ -717,7 +863,10 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     if (!body_json.get_str("name").empty()) cfg.name = body_json.get_str("name");
     if (const auto* v = body_json.find("enabled")) cfg.enabled = v->b;
     if (const auto* v = body_json.find("is_bluetooth")) cfg.is_bluetooth = v->b;
-    if (const auto* v = body_json.find("bluetooth_latency_ms")) cfg.bluetooth_latency_ms = v->num;
+    if (const auto* v = body_json.find("bluetooth_latency_ms")) {
+      cfg.bluetooth_latency_ms = std::clamp(v->num, 0.0, 1000.0);
+      cfg.bt_latency_source = (cfg.bluetooth_latency_ms > 0.0) ? "user" : "none";
+    }
     if (const auto* v = body_json.find("user_offset_ms")) cfg.user_offset_ms = v->num;
     if (const auto* v = body_json.find("volume")) cfg.dsp.volume = static_cast<float>(std::clamp(v->num, 0.0, 2.0));
     if (const auto* v = body_json.find("muted")) cfg.dsp.muted = v->b;
@@ -777,14 +926,9 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
   if (req.method == "GET" && req.path == "/api/routing/calibrate/status") {
     auto cal = engine_.get_calibration_status();
     std::ostringstream os;
-    os << "{\"ok\":true,"
-       << "\"state\":\"" << studio::audio::calibration_state_name(cal.state) << "\","
-       << "\"target_endpoint_id\":\"" << studio::library::json_escape(cal.target_endpoint_id) << "\","
-       << "\"mic_device_id\":\"" << studio::library::json_escape(cal.mic_device_id) << "\","
-       << "\"valid\":" << (cal.valid ? "true" : "false") << ","
-       << "\"delay_ms\":" << cal.delay_ms << ","
-       << "\"peak_correlation\":" << cal.peak_correlation << ","
-       << "\"message\":\"" << studio::library::json_escape(cal.message) << "\"}";
+    os << "{\"ok\":true,\"calibration\":";
+    append_calibration_json(os, cal);
+    os << "}";
     return json_resp(200, os.str());
   }
 
@@ -793,68 +937,86 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     if (action.empty()) action = "start";
     if (action == "cancel") {
       engine_.cancel_calibration();
-      return json_resp(200, "{\"ok\":true,\"state\":\"cancelled\",\"note\":\"Acoustic calibration cancelled.\"}");
+      return json_resp(200, "{\"ok\":true,\"state\":\"cancelled\",\"note\":\"Acoustic calibration cancelled and routing restored.\"}");
     }
-    if (action == "apply") {
-      auto cal = engine_.get_calibration_status();
-      if (!cal.valid || cal.state != studio::audio::CalibrationState::Measured) {
-        return json_error(400, "No valid acoustic calibration measurement is available to apply.");
-      }
-      std::string ep_id = body_json.get_str("endpoint_id");
-      if (ep_id.empty()) ep_id = cal.target_endpoint_id;
-      auto existing = engine_.get_endpoint_configs();
-      bool found = false;
-      studio::audio::OutputEndpointConfig cfg;
-      for (const auto& e : existing) {
-        if (e.id == ep_id) { cfg = e; found = true; break; }
-      }
-      if (!found) return json_error(404, "Target calibration endpoint not found.");
-      cfg.user_offset_ms = std::clamp(cal.delay_ms, -500.0, 500.0);
-      engine_.upsert_endpoint_config(cfg);
+    auto persist_all_offsets = [&]() {
       auto s = library_.get_settings();
-      bool sfound = false;
-      for (auto& sep : s.endpoints) {
-        if (sep.id == ep_id) {
+      for (const auto& cfg : engine_.get_endpoint_configs()) {
+        bool sfound = false;
+        for (auto& sep : s.endpoints) {
+          if (sep.id == cfg.id) {
+            sep.user_offset_ms = cfg.user_offset_ms;
+            sfound = true;
+            break;
+          }
+        }
+        if (!sfound) {
+          studio::library::EndpointSavedConfig sep;
+          sep.id = cfg.id; sep.name = cfg.name; sep.enabled = cfg.enabled;
+          sep.is_bluetooth = cfg.is_bluetooth;
+          sep.bluetooth_latency_ms = cfg.bluetooth_latency_ms;
           sep.user_offset_ms = cfg.user_offset_ms;
-          sfound = true;
-          break;
+          sep.volume = cfg.dsp.volume; sep.muted = cfg.dsp.muted;
+          sep.bypass = cfg.dsp.bypass;
+          sep.clarity_preset = static_cast<int>(cfg.dsp.clarity);
+          sep.channel_mode = static_cast<int>(cfg.dsp.channel_mode);
+          s.endpoints.push_back(std::move(sep));
         }
       }
-      if (!sfound) {
-        studio::library::EndpointSavedConfig sep;
-        sep.id = cfg.id; sep.name = cfg.name; sep.enabled = cfg.enabled;
-        sep.is_bluetooth = cfg.is_bluetooth;
-        sep.bluetooth_latency_ms = cfg.bluetooth_latency_ms;
-        sep.user_offset_ms = cfg.user_offset_ms;
-        sep.volume = cfg.dsp.volume; sep.muted = cfg.dsp.muted;
-        sep.bypass = cfg.dsp.bypass;
-        sep.clarity_preset = static_cast<int>(cfg.dsp.clarity);
-        sep.channel_mode = static_cast<int>(cfg.dsp.channel_mode);
-        s.endpoints.push_back(std::move(sep));
-      }
       library_.update_settings(s);
+    };
+    if (action == "apply") {
+      std::string err;
+      if (!engine_.apply_calibration(&err)) {
+        return json_error(400, err.empty() ? "No valid calibration ready to apply." : err);
+      }
+      persist_all_offsets();
       if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
+      auto cal = engine_.get_calibration_status();
       std::ostringstream os;
-      os << "{\"ok\":true,\"applied_endpoint_id\":\"" << studio::library::json_escape(ep_id)
-         << "\",\"applied_offset_ms\":" << cfg.user_offset_ms << "}";
+      os << "{\"ok\":true,\"applied_endpoint_id\":\""
+         << studio::library::json_escape(cal.recommended_delay_endpoint_id)
+         << "\",\"applied_offset_ms\":" << cal.recommended_delay_ms
+         << ",\"relative_delay_ms\":" << cal.delay_ms
+         << ",\"can_undo\":" << (cal.can_undo ? "true" : "false") << "}";
       return json_resp(200, os.str());
     }
+    if (action == "undo") {
+      std::string err;
+      if (!engine_.undo_calibration(&err)) {
+        return json_error(400, err.empty() ? "Nothing to undo." : err);
+      }
+      persist_all_offsets();
+      if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
+      return json_resp(200, "{\"ok\":true,\"note\":\"Restored previous routing offsets.\"}");
+    }
 
-    // Default: start real mic acoustic calibration
+    // Default: start two-step Reference-vs-Target mic acoustic calibration
+    std::string ref_id = body_json.get_str("reference_endpoint_id");
     std::string target_id = body_json.get_str("target_endpoint_id");
+    auto existing = engine_.get_endpoint_configs();
     if (target_id.empty()) {
-      auto existing = engine_.get_endpoint_configs();
       for (const auto& e : existing) {
         if (e.enabled && !e.is_primary) { target_id = e.id; break; }
       }
-      if (target_id.empty() && !existing.empty()) target_id = existing.front().id;
+      if (target_id.empty() && existing.size() >= 2) target_id = existing.back().id;
+    }
+    if (ref_id.empty()) {
+      for (const auto& e : existing) {
+        if (e.is_primary && e.id != target_id) { ref_id = e.id; break; }
+      }
+      if (ref_id.empty()) {
+        for (const auto& e : existing) {
+          if (e.id != target_id) { ref_id = e.id; break; }
+        }
+      }
     }
     std::string mic_id = body_json.get_str("mic_device_id");
     std::string err;
-    if (!engine_.start_calibration(target_id, mic_id, &err)) {
+    if (!engine_.start_calibration(ref_id, target_id, mic_id, &err)) {
       return json_error(400, err.empty() ? "Could not start calibration." : err);
     }
-    return json_resp(200, "{\"ok\":true,\"state\":\"capturing\",\"note\":\"Acoustic chirp emitted; listening on selected microphone...\"}");
+    return json_resp(200, "{\"ok\":true,\"state\":\"preparing_mic\",\"note\":\"Opening microphone before emitting isolated Reference & Target probes...\"}");
   }
 
   // 4. Transport Load & Control (Single Authoritative Clock)
@@ -1281,6 +1443,13 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "\"recommended_lightweight\":\"" << studio::library::json_escape(disc.recommended_lightweight_model) << "\","
        << "\"recommended_alt\":\"" << studio::library::json_escape(disc.recommended_alt_model) << "\","
        << "\"whisper_configured\":" << (disc.whisper_configured ? "true" : "false") << ","
+       << "\"whisper_exe_path\":\"" << studio::library::json_escape(s.whisper_exe_path) << "\","
+       << "\"whisper_model_path\":\"" << studio::library::json_escape(s.whisper_model_path) << "\","
+#ifdef _WIN32
+       << "\"whisper_supported\":true,"
+#else
+       << "\"whisper_supported\":false,"
+#endif
        << "\"speech_available\":" << (disc.speech_available ? "true" : "false") << ","
        << "\"installed_models\":[";
     for (size_t i = 0; i < disc.installed_models.size(); ++i) {
@@ -1341,6 +1510,81 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     return json_resp(200, "{\"ok\":true,\"message\":\"" + studio::library::json_escape(msg) + "\"}");
   }
 
+  if (req.method == "POST" && req.path == "/api/whisper/transcribe") {
+#ifndef _WIN32
+    return json_error(503, "Local whisper.cpp transcription is unavailable on Linux (requires Windows runtime).");
+#else
+    std::string id = body_json.get_str("track_id");
+    if (id.empty()) id = active_track_id_;
+    if (!studio::library::is_safe_id(id)) return json_error(400, "Invalid or missing track_id.");
+    auto s = library_.get_settings();
+    if (s.whisper_exe_path.empty() || s.whisper_model_path.empty()) {
+      return json_error(400, "Whisper executable path and GGML model path must be configured in Settings first.");
+    }
+    studio::library::TrackEntry t;
+    if (!library_.get_track(id, t)) return json_error(404, "Track not found.");
+    if (!t.media_available || t.original_path.empty()) {
+      return json_error(400, "Track has no local audio file to transcribe.");
+    }
+
+    int cur = active_jobs_.fetch_add(1);
+    if (cur >= kMaxConcurrentJobs) {
+      active_jobs_.fetch_sub(1);
+      return json_error(429, "Transcription/processing queue is busy (max 2 concurrent jobs).");
+    }
+    struct Guard { std::atomic<int>& a; ~Guard() { a.fetch_sub(1); } } guard{active_jobs_};
+
+    std::string wav_path = t.original_path;
+    bool temp_wav = false;
+    if (ytl::to_lower_ascii(fs::path(wav_path).extension().string()) != ".wav") {
+      std::vector<float> stereo;
+      std::string dec_err;
+      if (!studio::audio::decode_audio_file(t.original_path, 16000, stereo, &dec_err)) {
+        return json_error(400, dec_err.empty() ? "Failed to decode audio for Whisper." : dec_err);
+      }
+      std::string tmp_dst;
+      if (!studio::library::resolve_safe_child_path(library_.media_dir(), id + "_whisper_tmp.wav", tmp_dst)) {
+        return json_error(500, "Invalid temp path.");
+      }
+      drwav_data_format wfmt{};
+      wfmt.container = drwav_container_riff;
+      wfmt.format = DR_WAVE_FORMAT_PCM;
+      wfmt.channels = 1;
+      wfmt.sampleRate = 16000;
+      wfmt.bitsPerSample = 16;
+      drwav wav{};
+      if (!drwav_init_file_write(&wav, tmp_dst.c_str(), &wfmt, nullptr)) {
+        return json_error(500, "Failed to write temporary 16kHz WAV for Whisper.");
+      }
+      std::vector<int16_t> pcm16(stereo.size() / 2);
+      for (size_t i = 0; i < pcm16.size(); ++i) {
+        float m = std::clamp(0.5f * (stereo[i * 2] + stereo[i * 2 + 1]), -1.0f, 1.0f);
+        pcm16[i] = static_cast<int16_t>(std::llround(m * 32767.0f));
+      }
+      drwav_write_pcm_frames(&wav, pcm16.size(), pcm16.data());
+      drwav_uninit(&wav);
+      wav_path = tmp_dst;
+      temp_wav = true;
+    }
+
+    std::string out_lrc;
+    std::string err;
+    bool ok = studio::copilot::transcribe_local_audio_whisper(
+        s.whisper_exe_path, s.whisper_model_path, wav_path, out_lrc, err);
+    if (temp_wav) {
+      std::error_code ec;
+      fs::remove(wav_path, ec);
+    }
+    if (!ok) {
+      return json_error(400, err.empty() ? "Whisper transcription failed." : err);
+    }
+
+    library_.save_track_lyrics(t.id, out_lrc, true, "whisper_local_unverified", true);
+    return json_resp(200, "{\"ok\":true,\"requires_review\":true,\"lyrics_status\":\"ai_unverified\",\"lyrics\":\"" +
+                              studio::library::json_escape(out_lrc) + "\"}");
+#endif
+  }
+
   if (req.method == "POST" && req.path == "/api/settings") {
     auto s = library_.get_settings();
     if (!body_json.get_str("ui_theme").empty()) s.ui_theme = body_json.get_str("ui_theme");
@@ -1364,6 +1608,8 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
       }
     }
     if (body_json.find("copilot_model")) s.copilot_model = ytl::trim(body_json.get_str("copilot_model"));
+    if (body_json.find("whisper_exe_path")) s.whisper_exe_path = ytl::trim(body_json.get_str("whisper_exe_path"));
+    if (body_json.find("whisper_model_path")) s.whisper_model_path = ytl::trim(body_json.get_str("whisper_model_path"));
     if (const auto* v = body_json.find("copilot_use_gpu")) s.copilot_use_gpu = v->b;
     if (const auto* v = body_json.find("copilot_speech_enabled")) s.copilot_speech_enabled = v->b;
     if (const auto* v = body_json.find("global_bypass_dsp")) s.global_bypass_dsp = v->b;

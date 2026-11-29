@@ -143,50 +143,77 @@ std::string get_device_prop_string(IMMDevice* dev, const PROPERTYKEY& key) {
   if (SUCCEEDED(store->GetValue(key, &pv))) {
     if (pv.vt == VT_LPWSTR && pv.pwszVal) {
       result = wide_to_utf8(pv.pwszVal);
+    } else if (pv.vt == VT_CLSID && pv.puuid) {
+      wchar_t buf[64]{};
+      if (StringFromGUID2(*pv.puuid, buf, 64) > 0) {
+        result = normalize_guid_braced(wide_to_utf8(buf));
+      }
+    } else if (pv.vt == (VT_VECTOR | VT_LPWSTR) && pv.calpwstr.pElems) {
+      for (ULONG i = 0; i < pv.calpwstr.cElems; ++i) {
+        if (pv.calpwstr.pElems[i]) {
+          if (!result.empty()) result += " ";
+          result += wide_to_utf8(pv.calpwstr.pElems[i]);
+        }
+      }
     }
   }
   PropVariantClear(&pv);
   return result;
 }
 
-bool contains_ci(const std::string& hay, const char* needle) {
-  std::string h = hay;
-  std::string n = needle;
-  for (char& c : h) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return h.find(n) != std::string::npos;
+uint32_t get_device_prop_u32(IMMDevice* dev, const PROPERTYKEY& key) {
+  ComPtr<IPropertyStore> store;
+  if (FAILED(dev->OpenPropertyStore(STGM_READ, store.put())) || !store) return 0;
+  PROPVARIANT pv;
+  PropVariantInit(&pv);
+  uint32_t val = 0;
+  if (SUCCEEDED(store->GetValue(key, &pv))) {
+    if (pv.vt == VT_UI4) val = pv.ulVal;
+    else if (pv.vt == VT_I4 && pv.lVal >= 0) val = static_cast<uint32_t>(pv.lVal);
+  }
+  PropVariantClear(&pv);
+  return val;
 }
 
-bool is_bluetooth_device(IMMDevice* dev, const std::string& name) {
-  std::string enum_name = get_device_prop_string(dev, PKEY_Device_EnumeratorName);
-  std::string dev_desc = get_device_prop_string(dev, PKEY_Device_DeviceDesc);
-  std::string iface_name = get_device_prop_string(dev, PKEY_DeviceInterface_FriendlyName);
-  if (contains_ci(enum_name, "BTHENUM") || contains_ci(enum_name, "BTHHFENUM") ||
-      contains_ci(enum_name, "BTHLE") || contains_ci(enum_name, "BTH")) {
-    return true;
-  }
-  const std::string combined = name + " " + dev_desc + " " + iface_name;
-  static const char* const kBtHints[] = {
-      "bluetooth", "a2dp", "avrcp", "hands-free", "airpods", "galaxy buds",
-      "pixel buds", "soundcore", "sony wh-", "sony wf-", "jbl ", "bose ",
-      "beats", "marshall", "anker", "wireless stereo"
-  };
-  for (const char* hint : kBtHints) {
-    if (contains_ci(combined, hint)) return true;
-  }
-  return false;
+BluetoothEndpointHint extract_endpoint_hint(IMMDevice* dev,
+                                            const std::string& id,
+                                            const std::string& name,
+                                            bool is_capture,
+                                            bool is_active,
+                                            bool capture_stream_open) {
+  BluetoothEndpointHint h;
+  h.id = id;
+  h.name = name;
+  h.container_id = normalize_guid_braced(get_device_prop_string(dev, PKEY_Device_ContainerId));
+  h.enumerator_name = get_device_prop_string(dev, PKEY_Device_EnumeratorName);
+  h.device_desc = get_device_prop_string(dev, PKEY_Device_DeviceDesc);
+  h.hardware_ids = get_device_prop_string(dev, PKEY_Device_HardwareIds);
+  h.interface_friendly = get_device_prop_string(dev, PKEY_DeviceInterface_FriendlyName);
+  static const PROPERTYKEY kPkeyAudioEndpointFormFactor = {
+      {0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 0};
+  h.form_factor = get_device_prop_u32(dev, kPkeyAudioEndpointFormFactor);
+  h.is_capture = is_capture;
+  h.is_active = is_active;
+  h.capture_stream_open = capture_stream_open;
+  return h;
 }
 
 }  // namespace
 
 struct WasapiBackend::Impl {
-  explicit Impl(AudioEngine& eng) : engine(eng) {}
+  Impl(AudioEngine& eng, std::string bt_script)
+      : engine(eng), bt_watcher_script_path(std::move(bt_script)) {}
 
   AudioEngine& engine;
+  std::string bt_watcher_script_path;
+  BluetoothDiscoveryManager bt_discovery;
   std::atomic<bool> running{false};
   std::atomic<bool> reset_requested{false};
   std::atomic<bool> device_list_dirty{true};
+  std::atomic<bool> mic_stream_active{false};
   std::atomic<uint64_t> epoch{1};
+  std::mutex active_mic_mu;
+  std::string active_mic_id;
 
   std::thread supervisor_thread;
   std::thread capture_thread;
@@ -241,6 +268,7 @@ struct WasapiBackend::Impl {
       return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override {
+      owner_->device_list_dirty.store(true);
       return S_OK;
     }
 
@@ -265,16 +293,17 @@ struct WasapiBackend::Impl {
     auto configs = engine.get_endpoint_configs();
     EngineMode mode = engine.mode();
     std::string primary_id = engine.get_diagnostics().primary_device_id;
+    bool cal_active = engine.is_calibrating();
 
     std::lock_guard<std::mutex> lock(workers_mu);
-    // Stop workers for disabled or removed endpoints (or primary in LoopbackMirror)
+    // Stop workers for disabled or removed endpoints (unless temporarily needed for isolated calibration!)
     for (auto it = render_workers.begin(); it != render_workers.end();) {
       bool keep = false;
       for (const auto& c : configs) {
-        if (c.id == it->first && c.enabled) {
-          if (mode == EngineMode::StudioTransport || c.id != primary_id) {
-            keep = true;
-          }
+        if (c.id == it->first &&
+            ((c.enabled && (mode == EngineMode::StudioTransport || c.id != primary_id || cal_active)) ||
+             engine.is_calibration_output_active_for(c.id))) {
+          keep = true;
           break;
         }
       }
@@ -287,10 +316,11 @@ struct WasapiBackend::Impl {
       }
     }
 
-    // Start workers for newly enabled endpoints
+    // Start workers for newly enabled endpoints or active calibration targets
     for (const auto& c : configs) {
-      if (!c.enabled) continue;
-      if (mode == EngineMode::LoopbackMirror && c.id == primary_id) continue;
+      bool needed_for_cal = engine.is_calibration_output_active_for(c.id);
+      if (!c.enabled && !needed_for_cal) continue;
+      if (!needed_for_cal && mode == EngineMode::LoopbackMirror && c.id == primary_id) continue;
       if (render_workers.find(c.id) != render_workers.end()) continue;
 
       auto w = std::make_unique<RenderWorker>();
@@ -713,11 +743,24 @@ struct WasapiBackend::Impl {
         continue;
       }
 
-      std::string target_mic_id = engine.is_calibrating() ? engine.active_calibration_mic_id() : "";
+      const bool cal_mode = engine.is_calibrating();
+      std::string target_mic_id = cal_mode ? engine.active_calibration_mic_id() : "";
       ComPtr<IMMDevice> mic_dev;
       if (!target_mic_id.empty()) {
         std::wstring wmic = utf8_to_wide(target_mic_id);
         enumerator->GetDevice(wmic.c_str(), mic_dev.put());
+        if (mic_dev) {
+          DWORD mst = 0;
+          if (FAILED(mic_dev->GetState(&mst)) || mst != DEVICE_STATE_ACTIVE) {
+            mic_dev.reset();
+          }
+        }
+        if (!mic_dev && cal_mode) {
+          engine.confirm_calibration_mic_ready(
+              target_mic_id, false, "Selected calibration microphone is unavailable or disconnected.");
+          Sleep(200);
+          continue;
+        }
       }
       if (!mic_dev) {
         if (FAILED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, mic_dev.put())) ||
@@ -726,20 +769,39 @@ struct WasapiBackend::Impl {
         }
       }
       if (!mic_dev) {
+        if (cal_mode) {
+          engine.confirm_calibration_mic_ready(
+              "", false, "No active Windows microphone capture device is available.");
+        }
         Sleep(400);
         continue;
+      }
+
+      std::string actual_mic_id;
+      {
+        LPWSTR raw_mid = nullptr;
+        if (SUCCEEDED(mic_dev->GetId(&raw_mid)) && raw_mid) {
+          actual_mic_id = wide_to_utf8(raw_mid);
+          CoTaskMemFree(raw_mid);
+        }
       }
 
       ComPtr<IAudioClient> mic_client;
       if (FAILED(mic_dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                    reinterpret_cast<void**>(mic_client.put()))) ||
           !mic_client) {
+        if (cal_mode) {
+          engine.confirm_calibration_mic_ready(actual_mic_id, false, "Failed to activate microphone IAudioClient.");
+        }
         Sleep(400);
         continue;
       }
 
       WAVEFORMATEX* pMix = nullptr;
       if (FAILED(mic_client->GetMixFormat(&pMix)) || !pMix) {
+        if (cal_mode) {
+          engine.confirm_calibration_mic_ready(actual_mic_id, false, "Failed to read microphone mix format.");
+        }
         Sleep(400);
         continue;
       }
@@ -747,6 +809,10 @@ struct WasapiBackend::Impl {
       HRESULT hr = mic_client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200000, 0, pMix, nullptr);
       CoTaskMemFree(pMix);
       if (FAILED(hr)) {
+        if (cal_mode) {
+          engine.confirm_calibration_mic_ready(actual_mic_id, false,
+                                               format_hresult("Microphone Initialize", hr));
+        }
         Sleep(400);
         continue;
       }
@@ -755,18 +821,34 @@ struct WasapiBackend::Impl {
       if (FAILED(mic_client->GetService(__uuidof(IAudioCaptureClient),
                                         reinterpret_cast<void**>(cap_client.put()))) ||
           !cap_client) {
+        if (cal_mode) {
+          engine.confirm_calibration_mic_ready(actual_mic_id, false, "Failed to acquire IAudioCaptureClient.");
+        }
         Sleep(400);
         continue;
       }
 
       if (FAILED(mic_client->Start())) {
+        if (cal_mode) {
+          engine.confirm_calibration_mic_ready(actual_mic_id, false, "Failed to start microphone capture stream.");
+        }
         Sleep(400);
         continue;
       }
 
+      {
+        std::lock_guard<std::mutex> ml(active_mic_mu);
+        active_mic_id = actual_mic_id;
+      }
+      mic_stream_active.store(true);
+      if (engine.is_calibrating()) {
+        engine.confirm_calibration_mic_ready(actual_mic_id, true, "");
+      }
+
       while (running.load() && (engine.is_mic_enabled() || engine.is_calibrating()) &&
              !reset_requested.load() &&
-             (!engine.is_calibrating() || engine.active_calibration_mic_id() == target_mic_id)) {
+             (!engine.is_calibrating() || engine.active_calibration_mic_id().empty() ||
+              engine.active_calibration_mic_id() == actual_mic_id)) {
         Sleep(5);
         UINT32 pkt = 0;
         while (SUCCEEDED(cap_client->GetNextPacketSize(&pkt)) && pkt > 0) {
@@ -804,27 +886,35 @@ struct WasapiBackend::Impl {
         }
       }
       mic_client->Stop();
+      mic_stream_active.store(false);
+      {
+        std::lock_guard<std::mutex> ml(active_mic_mu);
+        active_mic_id.clear();
+      }
     }
     if (SUCCEEDED(co_hr)) CoUninitialize();
   }
 
   void sync_discovered_devices(const std::vector<DeviceDescriptor>& devs) {
     auto existing = engine.get_endpoint_configs();
-    std::string primary_id = engine.selected_primary_device();
+    std::string chosen_primary = engine.selected_primary_device();
 
-    bool primary_active = false;
+    bool chosen_primary_active = false;
     std::string default_active_id;
     for (const auto& d : devs) {
       if (d.is_capture || !d.is_active) continue;
       if (d.is_default_render) default_active_id = d.id;
-      if (!primary_id.empty() && d.id == primary_id) primary_active = true;
+      if (!chosen_primary.empty() && d.id == chosen_primary) chosen_primary_active = true;
     }
-    if (!primary_active && !default_active_id.empty()) {
-      primary_id = default_active_id;
-      engine.set_primary_device(primary_id);
+    // Preserve user's explicit primary selection across temporary BT disconnects/sleep;
+    // only fall back to Windows default if user has never chosen a primary endpoint.
+    std::string effective_primary = chosen_primary;
+    if (chosen_primary.empty() && !default_active_id.empty()) {
+      effective_primary = default_active_id;
+      engine.set_primary_device(effective_primary);
     }
 
-    // Update or register all discovered active render devices + paired Bluetooth devices
+    // Update or register discovered WASAPI endpoints (NEVER fabricate audio endpoints or 140 ms BT delay!)
     for (const auto& d : devs) {
       if (d.is_capture) continue;
       OutputEndpointConfig cfg;
@@ -840,40 +930,45 @@ struct WasapiBackend::Impl {
         cfg.id = d.id;
         cfg.dsp.bypass = true;  // Always natural flat bypass by default!
         cfg.dsp.clarity = ClarityPreset::Off;
-        cfg.enabled = d.is_active && (d.id == primary_id);
-        // Sensible initial A2DP latency estimate for newly discovered stereo Bluetooth speakers
-        cfg.bluetooth_latency_ms = (d.is_bluetooth && !d.is_hands_free) ? 140.0 : 0.0;
+        // Never auto-enable newly discovered speakers; enable only the initial active primary endpoint.
+        cfg.enabled = d.is_active && !effective_primary.empty() && (d.id == effective_primary);
+        cfg.bluetooth_latency_ms = 0.0;
+        cfg.bt_latency_source = "none";
       }
       cfg.name = d.name;
-      cfg.is_primary = (d.id == primary_id);
+      cfg.is_primary = !effective_primary.empty() && (d.id == effective_primary);
       cfg.is_bluetooth = d.is_bluetooth;
       cfg.is_hands_free = d.is_hands_free;
+      cfg.bt_profile_label = d.bt_profile_label;
+      cfg.container_id = d.container_id;
+      cfg.aep_id = d.aep_id;
       cfg.is_connected = d.is_active;
       engine.upsert_endpoint_config(cfg);
 
       if (!d.is_active) {
         engine.update_endpoint_runtime(d.id, EndpointState::Disconnected, d.native_format,
-                                       0.0, 0, 0, 0, 0.0,
+                                       0.0, 0, 0, 0, -1.0,
                                        d.is_bluetooth ? "Bluetooth device paired/offline" : "Device unplugged");
       } else if (d.native_format.is_valid() && !found) {
         engine.update_endpoint_runtime(d.id,
                                        cfg.enabled ? EndpointState::Initializing : EndpointState::Standby,
-                                       d.native_format, 0.0, 0, 0, 0, 0.0, "");
+                                       d.native_format, 0.0, 0, 0, 0, -1.0, "");
       }
     }
+    (void)chosen_primary_active;
 
-    // Mark any previously known endpoints no longer returned as Disconnected
+    // Mark any previously known endpoints no longer returned as Disconnected (preserving user offsets!)
     for (const auto& ex : existing) {
       bool seen = false;
       for (const auto& d : devs) {
-        if (d.id == ex.id) { seen = true; break; }
+        if (!d.is_capture && d.id == ex.id) { seen = true; break; }
       }
       if (!seen) {
         OutputEndpointConfig cfg = ex;
         cfg.is_connected = false;
         engine.upsert_endpoint_config(cfg);
         engine.update_endpoint_runtime(ex.id, EndpointState::Disconnected, {},
-                                       0.0, 0, 0, 0, 0.0, "Device disconnected");
+                                       0.0, 0, 0, 0, -1.0, "Device disconnected");
       }
     }
   }
@@ -897,6 +992,7 @@ struct WasapiBackend::Impl {
       bool periodic = (now - last_poll) >= std::chrono::seconds(5);
       if (device_list_dirty.exchange(false) || periodic) {
         last_poll = now;
+        bt_discovery.probe_windows_radios();
         auto devs = enumerate_devices_internal();
         sync_discovered_devices(devs);
       }
@@ -913,6 +1009,15 @@ struct WasapiBackend::Impl {
 
   std::vector<DeviceDescriptor> enumerate_devices_internal() {
     std::vector<DeviceDescriptor> out;
+    std::vector<BluetoothEndpointHint> hints;
+
+    std::string cur_active_mic;
+    bool cur_mic_open = mic_stream_active.load();
+    if (cur_mic_open) {
+      std::lock_guard<std::mutex> ml(active_mic_mu);
+      cur_active_mic = active_mic_id;
+    }
+
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                    __uuidof(IMMDeviceEnumerator),
@@ -951,21 +1056,16 @@ struct WasapiBackend::Impl {
           }
           std::string name = get_device_prop_string(dev.ptr, PKEY_Device_FriendlyName);
           if (name.empty()) name = "Audio Output Device";
-          bool is_bt = is_bluetooth_device(dev.ptr, name);
-          bool is_hf = contains_ci(name, "Hands-Free");
 
-          // Only list unplugged devices if they are Bluetooth (so disconnected paired BT speakers show clearly)
-          if (!active && !is_bt) continue;
+          hints.push_back(extract_endpoint_hint(dev.ptr, id, name, false, active, false));
 
           DeviceDescriptor dd;
           dd.id = id;
           dd.name = name;
           dd.is_default_render = active && (!def_render_id.empty() && id == def_render_id);
-          dd.is_bluetooth = is_bt;
-          dd.is_hands_free = is_hf;
           dd.is_active = active;
           dd.state_label = active ? "active" : "unplugged";
-          dd.connection_type = is_bt ? (is_hf ? "Bluetooth Hands-Free" : "Bluetooth A2DP") : "Wired / System";
+          dd.container_id = hints.back().container_id;
 
           if (active) {
             ComPtr<IAudioClient> ac;
@@ -1012,16 +1112,17 @@ struct WasapiBackend::Impl {
           std::string name = get_device_prop_string(dev.ptr, PKEY_Device_FriendlyName);
           if (name.empty()) name = "Microphone Input";
 
+          bool cap_open = cur_mic_open && !cur_active_mic.empty() && (id == cur_active_mic);
+          hints.push_back(extract_endpoint_hint(dev.ptr, id, name, true, true, cap_open));
+
           DeviceDescriptor dd;
           dd.id = id;
           dd.name = name;
           dd.is_capture = true;
           dd.is_default_capture = (!def_cap_id.empty() && id == def_cap_id);
-          dd.is_bluetooth = is_bluetooth_device(dev.ptr, name);
-          dd.is_hands_free = contains_ci(name, "Hands-Free");
           dd.is_active = true;
           dd.state_label = "active";
-          dd.connection_type = dd.is_bluetooth ? "Bluetooth Mic" : "Microphone / Line-In";
+          dd.container_id = hints.back().container_id;
 
           ComPtr<IAudioClient> ac;
           if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
@@ -1037,11 +1138,32 @@ struct WasapiBackend::Impl {
         }
       }
     }
-    return out;
+
+    auto bt_map = bt_discovery.reconcile_endpoints(hints);
+    std::vector<DeviceDescriptor> filtered;
+    filtered.reserve(out.size());
+    for (auto& dd : out) {
+      auto it = bt_map.find(dd.id);
+      if (it != bt_map.end() && it->second.is_bluetooth) {
+        dd.is_bluetooth = true;
+        dd.is_hands_free = it->second.is_hands_free;
+        dd.bt_profile = it->second.profile;
+        dd.bt_profile_label = it->second.profile_label;
+        dd.aep_id = it->second.aep_id;
+        dd.connection_type = dd.is_capture ? "Bluetooth Mic" : it->second.profile_label;
+      } else {
+        dd.connection_type = dd.is_capture ? "Microphone / Line-In" : "Wired / System";
+      }
+      // Only include unplugged endpoints if they are genuinely Bluetooth endpoints
+      if (!dd.is_active && !dd.is_bluetooth) continue;
+      filtered.push_back(std::move(dd));
+    }
+    return filtered;
   }
 };
 
-WasapiBackend::WasapiBackend(AudioEngine& engine) : impl_(new Impl(engine)) {}
+WasapiBackend::WasapiBackend(AudioEngine& engine, std::string bt_watcher_script_path)
+    : impl_(new Impl(engine, std::move(bt_watcher_script_path))) {}
 
 WasapiBackend::~WasapiBackend() {
   stop();
@@ -1050,6 +1172,8 @@ WasapiBackend::~WasapiBackend() {
 
 bool WasapiBackend::start() {
   if (impl_->running.exchange(true)) return true;
+  impl_->bt_discovery.set_on_change([this]() { impl_->device_list_dirty.store(true); });
+  impl_->bt_discovery.start(impl_->bt_watcher_script_path);
   impl_->supervisor_thread = std::thread([this]() { impl_->run_supervisor(); });
   impl_->capture_thread = std::thread([this]() { impl_->run_capture_loop(); });
   impl_->mic_thread = std::thread([this]() { impl_->run_mic_loop(); });
@@ -1058,6 +1182,7 @@ bool WasapiBackend::start() {
 
 void WasapiBackend::stop() {
   if (!impl_->running.exchange(false)) return;
+  impl_->bt_discovery.stop();
   impl_->stop_all_render_workers();
   if (impl_->capture_thread.joinable()) impl_->capture_thread.join();
   if (impl_->mic_thread.joinable()) impl_->mic_thread.join();
@@ -1076,9 +1201,14 @@ void WasapiBackend::refresh_devices_async() {
 
 std::vector<DeviceDescriptor> WasapiBackend::enumerate_devices() {
   HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  impl_->bt_discovery.probe_windows_radios();
   auto out = impl_->enumerate_devices_internal();
   if (SUCCEEDED(co_hr)) CoUninitialize();
   return out;
+}
+
+BluetoothSnapshot WasapiBackend::bluetooth_snapshot() const {
+  return impl_->bt_discovery.snapshot();
 }
 
 }  // namespace studio::audio

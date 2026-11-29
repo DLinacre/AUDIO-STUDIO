@@ -28,6 +28,7 @@ struct DesktopLyricsBridge {
   std::function<void()> retry_desktop_attach;
   std::function<void()> refresh_audio_endpoints;
   std::function<std::vector<studio::audio::DeviceDescriptor>()> enumerate_devices;
+  std::function<studio::audio::BluetoothSnapshot()> get_bluetooth_snapshot;
 };
 
 struct HttpRequest {

@@ -101,23 +101,39 @@ void to_stereo_interleaved(const float* in, size_t frames, uint32_t channels, st
 
 const char* endpoint_state_name(EndpointState s) {
   switch (s) {
-    case EndpointState::Standby: return "Standby";
-    case EndpointState::Initializing: return "Initializing";
-    case EndpointState::Active: return "Active";
-    case EndpointState::Recovering: return "Recovering";
-    case EndpointState::Disconnected: return "Disconnected";
-    case EndpointState::Error: return "Error";
-    default: return "Unknown";
+    case EndpointState::Standby: return "standby";
+    case EndpointState::Initializing: return "initializing";
+    case EndpointState::Active: return "active";
+    case EndpointState::Recovering: return "recovering";
+    case EndpointState::Disconnected: return "disconnected";
+    case EndpointState::Error: return "error";
+    default: return "unknown";
   }
 }
 
 const char* calibration_state_name(CalibrationState s) {
   switch (s) {
     case CalibrationState::Idle: return "idle";
+    case CalibrationState::PreparingMic: return "preparing_mic";
     case CalibrationState::Capturing: return "capturing";
+    case CalibrationState::Processing: return "processing";
     case CalibrationState::Measured: return "measured";
     case CalibrationState::Failed: return "failed";
     case CalibrationState::Cancelled: return "cancelled";
+    default: return "idle";
+  }
+}
+
+const char* calibration_phase_name(CalibrationPhase p) {
+  switch (p) {
+    case CalibrationPhase::Idle: return "idle";
+    case CalibrationPhase::PreparingMic: return "preparing_mic";
+    case CalibrationPhase::MeasuringReference: return "measuring_reference";
+    case CalibrationPhase::MeasuringTarget: return "measuring_target";
+    case CalibrationPhase::Processing: return "processing";
+    case CalibrationPhase::Completed: return "completed";
+    case CalibrationPhase::Failed: return "failed";
+    case CalibrationPhase::Cancelled: return "cancelled";
     default: return "idle";
   }
 }
@@ -231,15 +247,26 @@ AudioEngine::AudioEngine()
       mic_pitch_buf_(4096, 0.0f),
       rec_ring_buf_(kRecRingFrames * 2, 0.0f) {
   dist_slots_cache_.reserve(32);
+  cal_record_buf_.reserve(kMaxCalSamples);
+  cal_process_buf_.reserve(kMaxCalSamples);
+  cal_probe_.reserve(48000);
   uint32_t sr = engine_sr_atomic_.load();
   primary_clock_.reset(sr);
   mic_proc_.init(sr);
   pitch_detector_.set_sample_rate(sr);
   last_pitch_.note_name = "--";
-  cal_status_.message = "Ready to calibrate.";
+  cal_status_.message = "Ready to calibrate (select reference speaker, target speaker, and microphone).";
+  cal_worker_thread_ = std::thread([this]() { cal_worker_loop(); });
 }
 
 AudioEngine::~AudioEngine() {
+  cancel_calibration();
+  {
+    std::lock_guard<std::mutex> clock(cal_mu_);
+    cal_worker_stop_ = true;
+    cal_cv_.notify_all();
+  }
+  if (cal_worker_thread_.joinable()) cal_worker_thread_.join();
   stop_recording();
 }
 
@@ -445,68 +472,241 @@ void AudioEngine::trigger_calibration_probe() {
   overlay_cursor_ = 0;
 }
 
-bool AudioEngine::start_calibration(const std::string& target_endpoint_id,
+void AudioEngine::restore_calibration_routing_locked() {
+  // Restore pre-calibration endpoint enabled states without disturbing live audio beyond re-priming.
+  auto prev = cal_prev_configs_;
+  cal_isolated_endpoint_id_.clear();
+  for (const auto& cfg : prev) {
+    auto slot = find_slot(cfg.id);
+    if (!slot) continue;
+    std::lock_guard<std::mutex> sl(slot->mu);
+    slot->cfg.enabled = cfg.enabled;
+    slot->primed = false;
+  }
+}
+
+bool AudioEngine::start_calibration(const std::string& reference_endpoint_id,
+                                    const std::string& target_endpoint_id,
                                     const std::string& mic_device_id,
                                     std::string* err_out) {
-  if (target_endpoint_id.empty()) {
-    if (err_out) *err_out = "Target endpoint id is required for calibration.";
+  if (reference_endpoint_id.empty() || target_endpoint_id.empty()) {
+    if (err_out) *err_out = "Both reference and target endpoint IDs are required.";
     return false;
   }
+  if (reference_endpoint_id == target_endpoint_id) {
+    if (err_out) *err_out = "Reference speaker and target speaker must be two distinct endpoints.";
+    return false;
+  }
+
+  auto ref_slot = find_slot(reference_endpoint_id);
+  auto tgt_slot = find_slot(target_endpoint_id);
+  if (!ref_slot || !tgt_slot) {
+    if (err_out) *err_out = "Selected reference or target endpoint was not found.";
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> rlock(ref_slot->mu);
+    if (!ref_slot->cfg.is_connected || ref_slot->state == EndpointState::Disconnected ||
+        ref_slot->state == EndpointState::Error) {
+      if (err_out) *err_out = "Reference speaker is disconnected or in error state.";
+      return false;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> tlock(tgt_slot->mu);
+    if (!tgt_slot->cfg.is_connected || tgt_slot->state == EndpointState::Disconnected ||
+        tgt_slot->state == EndpointState::Error) {
+      if (err_out) *err_out = "Target speaker is disconnected or in error state.";
+      return false;
+    }
+  }
+
   uint32_t sr = engine_sr_atomic_.load();
   std::vector<float> probe = AcousticCalibrator::generate_probe(sr, 0.35);
+  auto cur_configs = get_endpoint_configs();
 
   {
     std::lock_guard<std::mutex> clock(cal_mu_);
+    cal_prev_configs_ = cur_configs;
+    cal_prev_mode_ = mode();
+    cal_prev_paused_ = is_paused();
     cal_sr_ = sr;
-    cal_probe_ = probe;
+    cal_probe_ = std::move(probe);
+    cal_probe_emit_cursor_ = 0;
     cal_record_buf_.clear();
-    cal_record_buf_.reserve(static_cast<size_t>(sr * 1.35));
-    cal_target_samples_ = static_cast<size_t>(sr * 1.15);
-    cal_started_ms_ = now_i64_steady_ms();
+    cal_process_buf_.clear();
+    cal_target_samples_ = std::min<size_t>(kMaxCalSamples, static_cast<size_t>(sr * 1.25));
+    int64_t now_ms = now_i64_steady_ms();
+    cal_started_ms_ = now_ms;
+    cal_last_rx_ms_ = now_ms;
+    cal_isolated_endpoint_id_.clear();
 
-    cal_status_.state = CalibrationState::Capturing;
+    cal_status_ = CalibrationStatus{};
+    cal_status_.state = CalibrationState::PreparingMic;
+    cal_status_.phase = CalibrationPhase::PreparingMic;
+    cal_status_.reference_endpoint_id = reference_endpoint_id;
     cal_status_.target_endpoint_id = target_endpoint_id;
     cal_status_.mic_device_id = mic_device_id;
+    cal_status_.mic_ready = false;
     cal_status_.valid = false;
-    cal_status_.delay_ms = 0.0;
-    cal_status_.peak_correlation = 0.0;
-    cal_status_.message = "Playing reference chirp and capturing microphone response...";
+    cal_status_.can_undo = !cal_undo_configs_.empty();
+    cal_status_.message = "Opening microphone capture stream before emitting probe...";
     calibrating_atomic_.store(true);
+    cal_cv_.notify_all();
+  }
+  return true;
+}
+
+void AudioEngine::confirm_calibration_mic_ready(const std::string& actual_mic_id,
+                                                bool ok,
+                                                const std::string& err_msg) {
+  std::lock_guard<std::mutex> clock(cal_mu_);
+  if (cal_status_.state != CalibrationState::PreparingMic) return;
+  if (!ok) {
+    cal_status_.state = CalibrationState::Failed;
+    cal_status_.phase = CalibrationPhase::Failed;
+    cal_status_.mic_ready = false;
+    cal_status_.valid = false;
+    cal_status_.message = err_msg.empty() ? "Selected microphone failed to open or start." : err_msg;
+    restore_calibration_routing_locked();
+    calibrating_atomic_.store(false);
+    cal_cv_.notify_all();
+    return;
+  }
+
+  if (!actual_mic_id.empty()) cal_status_.mic_device_id = actual_mic_id;
+  cal_status_.mic_ready = true;
+  cal_status_.state = CalibrationState::Capturing;
+  cal_status_.phase = CalibrationPhase::MeasuringReference;
+  cal_record_buf_.clear();
+  cal_probe_emit_cursor_ = 0;
+  cal_isolated_endpoint_id_ = cal_status_.reference_endpoint_id;
+  int64_t now_ms = now_i64_steady_ms();
+  cal_started_ms_ = now_ms;
+  cal_last_rx_ms_ = now_ms;
+  cal_status_.message = "Step 1/2: Playing isolated probe on reference speaker and capturing mic...";
+  cal_cv_.notify_all();
+}
+
+bool AudioEngine::apply_calibration(std::string* err_out) {
+  CalibrationStatus st;
+  {
+    std::lock_guard<std::mutex> clock(cal_mu_);
+    if (cal_status_.state != CalibrationState::Measured || !cal_status_.valid ||
+        cal_status_.recommended_delay_endpoint_id.empty()) {
+      if (err_out) *err_out = "No valid calibration measurement is ready to apply.";
+      return false;
+    }
+    st = cal_status_;
+  }
+
+  auto snapshot = get_endpoint_configs();
+  auto rec_slot = find_slot(st.recommended_delay_endpoint_id);
+  auto ref_slot = find_slot(st.reference_endpoint_id);
+  auto tgt_slot = find_slot(st.target_endpoint_id);
+  if (!rec_slot || !ref_slot || !tgt_slot) {
+    if (err_out) *err_out = "Measured endpoint no longer exists.";
+    return false;
   }
 
   {
-    std::lock_guard<std::mutex> tlock(transport_mu_);
-    overlay_stereo_.resize(probe.size() * 2);
-    for (size_t i = 0; i < probe.size(); ++i) {
-      overlay_stereo_[i * 2] = probe[i];
-      overlay_stereo_[i * 2 + 1] = probe[i];
+    std::lock_guard<std::mutex> clock(cal_mu_);
+    cal_undo_configs_ = std::move(snapshot);
+  }
+
+  double apply_ms = std::clamp(st.recommended_delay_ms, 0.0, 1000.0);
+  if (ref_slot == rec_slot) {
+    {
+      std::lock_guard<std::mutex> rl(ref_slot->mu);
+      ref_slot->cfg.user_offset_ms = apply_ms;
+      ref_slot->primed = false;
     }
-    overlay_cursor_ = 0;
+    {
+      std::lock_guard<std::mutex> tl(tgt_slot->mu);
+      tgt_slot->cfg.user_offset_ms = 0.0;
+      tgt_slot->cfg.measured_delay_valid = true;
+      tgt_slot->cfg.measured_relative_delay_ms = st.delay_ms;
+      tgt_slot->cfg.measured_reference_id = st.reference_endpoint_id;
+      tgt_slot->primed = false;
+    }
+  } else {
+    {
+      std::lock_guard<std::mutex> rl(ref_slot->mu);
+      ref_slot->cfg.user_offset_ms = 0.0;
+      ref_slot->primed = false;
+    }
+    {
+      std::lock_guard<std::mutex> tl(tgt_slot->mu);
+      tgt_slot->cfg.user_offset_ms = apply_ms;
+      tgt_slot->cfg.measured_delay_valid = true;
+      tgt_slot->cfg.measured_relative_delay_ms = st.delay_ms;
+      tgt_slot->cfg.measured_reference_id = st.reference_endpoint_id;
+      tgt_slot->primed = false;
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> clock(cal_mu_);
+    cal_status_.applied = true;
+    cal_status_.can_undo = true;
+    cal_status_.message = "Applied measured relative alignment offset (undo available).";
+  }
+  return true;
+}
+
+bool AudioEngine::undo_calibration(std::string* err_out) {
+  std::vector<OutputEndpointConfig> restore;
+  {
+    std::lock_guard<std::mutex> clock(cal_mu_);
+    if (cal_undo_configs_.empty()) {
+      if (err_out) *err_out = "Nothing to undo — no calibration offset has been applied.";
+      return false;
+    }
+    restore = cal_undo_configs_;
+    cal_undo_configs_.clear();
+  }
+  for (const auto& cfg : restore) {
+    auto slot = find_slot(cfg.id);
+    if (!slot) continue;
+    std::lock_guard<std::mutex> sl(slot->mu);
+    slot->cfg.user_offset_ms = cfg.user_offset_ms;
+    slot->cfg.bluetooth_latency_ms = cfg.bluetooth_latency_ms;
+    slot->cfg.bt_latency_source = cfg.bt_latency_source;
+    slot->cfg.measured_delay_valid = cfg.measured_delay_valid;
+    slot->cfg.measured_relative_delay_ms = cfg.measured_relative_delay_ms;
+    slot->cfg.measured_reference_id = cfg.measured_reference_id;
+    slot->primed = false;
+  }
+  {
+    std::lock_guard<std::mutex> clock(cal_mu_);
+    cal_status_.applied = false;
+    cal_status_.can_undo = false;
+    cal_status_.message = "Restored previous endpoint timing offsets.";
   }
   return true;
 }
 
 void AudioEngine::cancel_calibration() {
   calibrating_atomic_.store(false);
-  std::lock_guard<std::mutex> clock(cal_mu_);
-  cal_record_buf_.clear();
-  cal_status_.state = CalibrationState::Cancelled;
-  cal_status_.valid = false;
-  cal_status_.message = "Calibration cancelled.";
+  {
+    std::lock_guard<std::mutex> clock(cal_mu_);
+    if (cal_status_.state == CalibrationState::PreparingMic ||
+        cal_status_.state == CalibrationState::Capturing ||
+        cal_status_.state == CalibrationState::Processing) {
+      restore_calibration_routing_locked();
+      cal_status_.state = CalibrationState::Cancelled;
+      cal_status_.phase = CalibrationPhase::Cancelled;
+      cal_status_.valid = false;
+      cal_status_.message = "Calibration cancelled and previous routing restored.";
+    }
+    cal_record_buf_.clear();
+    cal_isolated_endpoint_id_.clear();
+    cal_cv_.notify_all();
+  }
 }
 
 CalibrationStatus AudioEngine::get_calibration_status() const {
   std::lock_guard<std::mutex> clock(cal_mu_);
-  if (cal_status_.state == CalibrationState::Capturing) {
-    int64_t elapsed = now_i64_steady_ms() - cal_started_ms_;
-    if (elapsed > 2800 && cal_record_buf_.empty()) {
-      CalibrationStatus timed_out = cal_status_;
-      timed_out.state = CalibrationState::Failed;
-      timed_out.valid = false;
-      timed_out.message = "No microphone input received. Check selected microphone and Windows mic permissions.";
-      return timed_out;
-    }
-  }
   return cal_status_;
 }
 
@@ -517,6 +717,188 @@ bool AudioEngine::is_calibrating() const {
 std::string AudioEngine::active_calibration_mic_id() const {
   std::lock_guard<std::mutex> clock(cal_mu_);
   return cal_status_.mic_device_id;
+}
+
+std::string AudioEngine::active_calibration_output_id() const {
+  std::lock_guard<std::mutex> clock(cal_mu_);
+  return cal_isolated_endpoint_id_;
+}
+
+bool AudioEngine::is_calibration_output_active_for(const std::string& id) const {
+  if (!calibrating_atomic_.load()) return false;
+  std::lock_guard<std::mutex> clock(cal_mu_);
+  return id == cal_status_.reference_endpoint_id || id == cal_status_.target_endpoint_id;
+}
+
+void AudioEngine::cal_worker_loop() {
+  while (true) {
+    bool do_process = false;
+    CalibrationPhase cur_phase = CalibrationPhase::Idle;
+    std::vector<float> probe_copy;
+    std::vector<float> rec_copy;
+    uint32_t sr = 48000;
+    std::string ref_id, tgt_id;
+
+    {
+      std::unique_lock<std::mutex> clock(cal_mu_);
+      cal_cv_.wait_for(clock, std::chrono::milliseconds(40), [&]() {
+        return cal_worker_stop_ || cal_status_.state == CalibrationState::Processing;
+      });
+      if (cal_worker_stop_) break;
+
+      if (cal_status_.state == CalibrationState::PreparingMic) {
+        int64_t elapsed = now_i64_steady_ms() - cal_started_ms_;
+        if (elapsed > 3000) {
+          cal_status_.state = CalibrationState::Failed;
+          cal_status_.phase = CalibrationPhase::Failed;
+          cal_status_.valid = false;
+          cal_status_.message = "Timed out waiting for microphone stream readiness.";
+          restore_calibration_routing_locked();
+          calibrating_atomic_.store(false);
+        }
+        continue;
+      }
+
+      if (cal_status_.state == CalibrationState::Capturing) {
+        int64_t now_ms = now_i64_steady_ms();
+        int64_t since_start = now_ms - cal_started_ms_;
+        int64_t since_rx = now_ms - cal_last_rx_ms_;
+        ref_id = cal_status_.reference_endpoint_id;
+        tgt_id = cal_status_.target_endpoint_id;
+
+        // Check endpoint disconnects during capture
+        clock.unlock();
+        bool endpoints_ok = true;
+        for (const auto& cid : {ref_id, tgt_id}) {
+          auto s = find_slot(cid);
+          if (!s) { endpoints_ok = false; break; }
+          std::lock_guard<std::mutex> sl(s->mu);
+          if (!s->cfg.is_connected || s->state == EndpointState::Disconnected ||
+              s->state == EndpointState::Error) {
+            endpoints_ok = false;
+            break;
+          }
+        }
+        clock.lock();
+        if (cal_status_.state != CalibrationState::Capturing) continue;
+
+        if (!endpoints_ok) {
+          cal_status_.state = CalibrationState::Failed;
+          cal_status_.phase = CalibrationPhase::Failed;
+          cal_status_.valid = false;
+          cal_status_.message = "Output endpoint disconnected during calibration; restored previous routing.";
+          restore_calibration_routing_locked();
+          calibrating_atomic_.store(false);
+          continue;
+        }
+
+        if ((cal_record_buf_.empty() && since_start > 1800) ||
+            (!cal_record_buf_.empty() && since_rx > 1500) ||
+            since_start > 8000) {
+          cal_status_.state = CalibrationState::Failed;
+          cal_status_.phase = CalibrationPhase::Failed;
+          cal_status_.valid = false;
+          cal_status_.message = cal_record_buf_.empty()
+              ? "No microphone audio received. Check selected microphone and Windows permissions."
+              : "Microphone capture stalled before completing calibration window.";
+          restore_calibration_routing_locked();
+          calibrating_atomic_.store(false);
+        }
+        continue;
+      }
+
+      if (cal_status_.state == CalibrationState::Processing) {
+        do_process = true;
+        cur_phase = cal_status_.phase;
+        probe_copy = cal_probe_;
+        rec_copy.swap(cal_process_buf_);
+        sr = cal_sr_;
+        ref_id = cal_status_.reference_endpoint_id;
+        tgt_id = cal_status_.target_endpoint_id;
+      }
+    }
+
+    if (!do_process) continue;
+
+    // Run O(N log N) FFT cross-correlation completely off real-time audio threads!
+    CalibrationResult res = AcousticCalibrator::measure_delay(probe_copy, rec_copy, sr, 800.0, 0.35);
+
+    if (!res.valid) {
+      std::lock_guard<std::mutex> clock(cal_mu_);
+      if (cal_status_.state == CalibrationState::Processing) {
+        cal_status_.state = CalibrationState::Failed;
+        cal_status_.phase = CalibrationPhase::Failed;
+        cal_status_.valid = false;
+        cal_status_.peak_correlation = res.peak_correlation;
+        cal_status_.message = std::string(cur_phase == CalibrationPhase::MeasuringReference
+                                              ? "Reference speaker probe not detected: "
+                                              : "Target speaker probe not detected: ") +
+                              res.message;
+        restore_calibration_routing_locked();
+        calibrating_atomic_.store(false);
+      }
+      continue;
+    }
+
+    if (cur_phase == CalibrationPhase::MeasuringReference) {
+      {
+        std::lock_guard<std::mutex> clock(cal_mu_);
+        if (cal_status_.state != CalibrationState::Processing) continue;
+        cal_status_.reference_arrival_ms = res.delay_ms;
+        cal_status_.reference_correlation = res.peak_correlation;
+        cal_status_.message = "Step 1/2 complete. Preparing target speaker measurement...";
+        cal_isolated_endpoint_id_.clear();
+      }
+      // Brief room acoustic decay pause (interruptible)
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+
+      std::lock_guard<std::mutex> clock(cal_mu_);
+      if (cal_worker_stop_ || cal_status_.state == CalibrationState::Cancelled ||
+          !calibrating_atomic_.load()) {
+        continue;
+      }
+      cal_record_buf_.clear();
+      cal_probe_emit_cursor_ = 0;
+      cal_status_.state = CalibrationState::Capturing;
+      cal_status_.phase = CalibrationPhase::MeasuringTarget;
+      cal_isolated_endpoint_id_ = tgt_id;
+      int64_t now_ms = now_i64_steady_ms();
+      cal_started_ms_ = now_ms;
+      cal_last_rx_ms_ = now_ms;
+      cal_status_.message = "Step 2/2: Playing isolated probe on target speaker and capturing mic...";
+    } else if (cur_phase == CalibrationPhase::MeasuringTarget) {
+      std::lock_guard<std::mutex> clock(cal_mu_);
+      if (cal_status_.state != CalibrationState::Processing) continue;
+      cal_status_.target_arrival_ms = res.delay_ms;
+      cal_status_.target_correlation = res.peak_correlation;
+      cal_status_.peak_correlation = std::min(cal_status_.reference_correlation,
+                                              cal_status_.target_correlation);
+      double rel_ms = cal_status_.target_arrival_ms - cal_status_.reference_arrival_ms;
+      cal_status_.delay_ms = rel_ms;
+      if (rel_ms >= 0.0) {
+        cal_status_.recommended_delay_endpoint_id = cal_status_.reference_endpoint_id;
+        cal_status_.recommended_delay_ms = rel_ms;
+      } else {
+        cal_status_.recommended_delay_endpoint_id = cal_status_.target_endpoint_id;
+        cal_status_.recommended_delay_ms = -rel_ms;
+      }
+      cal_status_.valid = true;
+      cal_status_.applied = false;
+      cal_status_.state = CalibrationState::Measured;
+      cal_status_.phase = CalibrationPhase::Completed;
+      cal_status_.message = "Relative acoustic delay measured. Click Apply Offset to update routing.";
+      restore_calibration_routing_locked();
+      calibrating_atomic_.store(false);
+
+      // Record telemetry on target endpoint without altering user offsets yet
+      if (auto tgt = find_slot(tgt_id)) {
+        std::lock_guard<std::mutex> tl(tgt->mu);
+        tgt->cfg.measured_delay_valid = true;
+        tgt->cfg.measured_relative_delay_ms = rel_ms;
+        tgt->cfg.measured_reference_id = ref_id;
+      }
+    }
+  }
 }
 
 void AudioEngine::set_mic_enabled(bool enabled) {
@@ -578,14 +960,19 @@ void AudioEngine::rec_writer_loop() {
 void AudioEngine::write_recording_ring(const float* stereo, size_t frames) {
   std::lock_guard<std::mutex> lock(rec_mu_);
   if (!recording_active_ || !wav_writer_ || !stereo || frames == 0) return;
+  uint64_t dropped = 0;
   for (size_t i = 0; i < frames; ++i) {
     size_t next_w = (rec_ring_write_ + 1) % kRecRingFrames;
     if (next_w == rec_ring_read_) {
       rec_ring_read_ = (rec_ring_read_ + 1) % kRecRingFrames;  // drop oldest sample instead of blocking audio thread
+      ++dropped;
     }
     rec_ring_buf_[rec_ring_write_ * 2] = stereo[i * 2];
     rec_ring_buf_[rec_ring_write_ * 2 + 1] = stereo[i * 2 + 1];
     rec_ring_write_ = next_w;
+  }
+  if (dropped > 0) {
+    rec_dropped_frames_atomic_.fetch_add(dropped);
   }
   rec_cv_.notify_one();
 }
@@ -614,6 +1001,7 @@ bool AudioEngine::start_recording(const std::string& wav_path, std::string* err_
   recording_path_ = wav_path;
   rec_ring_read_ = 0;
   rec_ring_write_ = 0;
+  rec_dropped_frames_atomic_.store(0);
   rec_thread_stop_ = false;
   rec_thread_ = std::thread([this]() { rec_writer_loop(); });
   return true;
@@ -920,28 +1308,26 @@ void AudioEngine::step_studio_transport(size_t frames, uint64_t /*qpc_ns*/) {
 void AudioEngine::push_mic_audio(const float* mono_samples, size_t frames) {
   if (!mono_samples || frames == 0) return;
 
-  // 1. Feed acoustic calibration buffer if calibrating (does not require mic FX enabled!)
+  // 1. Feed acoustic calibration buffer if calibrating (zero heap alloc, zero FFT on capture thread!)
   if (calibrating_atomic_.load()) {
     std::lock_guard<std::mutex> clock(cal_mu_);
     if (cal_status_.state == CalibrationState::Capturing) {
+      cal_last_rx_ms_ = now_i64_steady_ms();
       size_t remain = (cal_target_samples_ > cal_record_buf_.size())
                           ? (cal_target_samples_ - cal_record_buf_.size())
                           : 0;
       size_t copy_n = std::min(frames, remain);
-      cal_record_buf_.insert(cal_record_buf_.end(), mono_samples, mono_samples + copy_n);
+      if (copy_n > 0) {
+        cal_record_buf_.insert(cal_record_buf_.end(), mono_samples, mono_samples + copy_n);
+      }
       if (cal_record_buf_.size() >= cal_target_samples_) {
-        CalibrationResult res = AcousticCalibrator::measure_delay(cal_probe_, cal_record_buf_, cal_sr_, 600.0, 0.35);
-        cal_status_.valid = res.valid;
-        cal_status_.delay_ms = res.delay_ms;
-        cal_status_.peak_correlation = res.peak_correlation;
-        if (res.valid) {
-          cal_status_.state = CalibrationState::Measured;
-          cal_status_.message = res.message;
-        } else {
-          cal_status_.state = CalibrationState::Failed;
-          cal_status_.message = "Microphone could not detect reference chirp (" + res.message + ").";
-        }
-        calibrating_atomic_.store(false);
+        cal_process_buf_.swap(cal_record_buf_);
+        cal_record_buf_.clear();
+        cal_status_.state = CalibrationState::Processing;
+        cal_status_.message = (cal_status_.phase == CalibrationPhase::MeasuringReference)
+                                  ? "Analyzing reference speaker probe..."
+                                  : "Analyzing target speaker probe...";
+        cal_cv_.notify_one();
       }
     }
   }
@@ -1034,6 +1420,53 @@ bool AudioEngine::pull_endpoint_audio(const std::string& id,
 
   auto slot = find_slot(id);
   if (!slot) {
+    std::memset(out_raw, 0, frames * out_fmt.block_align());
+    if (out_is_silent) *out_is_silent = true;
+    return true;
+  }
+
+  // While acoustic calibration is active, isolate probe output strictly to the single active
+  // measurement endpoint (reference or target) and mute all other speakers so measurements stay clean.
+  if (calibrating_atomic_.load()) {
+    size_t use_frames = std::min(frames, EndpointSlot::kRenderScratchFrames);
+    bool emitted = false;
+    {
+      std::lock_guard<std::mutex> clock(cal_mu_);
+      if (cal_status_.state == CalibrationState::Capturing &&
+          !cal_isolated_endpoint_id_.empty() &&
+          id == cal_isolated_endpoint_id_ &&
+          !cal_probe_.empty() &&
+          cal_probe_emit_cursor_ < cal_probe_.size()) {
+        std::lock_guard<std::mutex> sl(slot->mu);
+        float* tmp_stereo = slot->render_scratch.data();
+        uint32_t out_sr = out_fmt.sample_rate > 0 ? out_fmt.sample_rate : cal_sr_;
+        double step = static_cast<double>(cal_sr_) / static_cast<double>(std::max(1u, out_sr));
+        double pos = static_cast<double>(cal_probe_emit_cursor_);
+        for (size_t i = 0; i < use_frames; ++i) {
+          size_t idx0 = static_cast<size_t>(pos);
+          if (idx0 >= cal_probe_.size()) {
+            tmp_stereo[i * 2] = 0.0f;
+            tmp_stereo[i * 2 + 1] = 0.0f;
+          } else {
+            size_t idx1 = std::min(idx0 + 1, cal_probe_.size() - 1);
+            float frac = static_cast<float>(pos - static_cast<double>(idx0));
+            float s = cal_probe_[idx0] * (1.0f - frac) + cal_probe_[idx1] * frac;
+            tmp_stereo[i * 2] = s;
+            tmp_stereo[i * 2 + 1] = s;
+            emitted = true;
+          }
+          pos += step;
+        }
+        cal_probe_emit_cursor_ = std::min(cal_probe_.size(), static_cast<size_t>(std::floor(pos)));
+        convert_from_stereo_float(tmp_stereo, use_frames, out_fmt, out_raw);
+        if (frames > use_frames) {
+          std::memset(out_raw + use_frames * out_fmt.block_align(), 0,
+                      (frames - use_frames) * out_fmt.block_align());
+        }
+        if (out_is_silent) *out_is_silent = !emitted;
+        return true;
+      }
+    }
     std::memset(out_raw, 0, frames * out_fmt.block_align());
     if (out_is_silent) *out_is_silent = true;
     return true;
@@ -1146,6 +1579,7 @@ EngineDiagnostics AudioEngine::get_diagnostics() const {
   {
     std::lock_guard<std::mutex> rlock(rec_mu_);
     d.recording_active = recording_active_;
+    d.recording_dropped_frames = rec_dropped_frames_atomic_.load();
     d.recording_path = recording_path_;
   }
 
@@ -1189,8 +1623,18 @@ EngineDiagnostics AudioEngine::get_diagnostics() const {
     ed.resampling_ratio = s->resampler.smoothed_ratio();
     ed.latency.clock_drift_ppm = s->clock.drift_ppm();
     ed.latency.endpoint_latency_ms = s->endpoint_latency_ms;
+    ed.latency.hardware_latency_ms = (s->format.sample_rate > 0 && s->state == EndpointState::Active)
+                                         ? s->hw_padding_ms
+                                         : -1.0;
     ed.latency.bluetooth_latency_ms = s->cfg.bluetooth_latency_ms;
+    ed.latency.bt_latency_source = s->cfg.bt_latency_source;
     ed.latency.user_offset_ms = s->cfg.user_offset_ms;
+    ed.latency.measured_delay_valid = s->cfg.measured_delay_valid;
+    ed.latency.measured_relative_delay_ms = s->cfg.measured_relative_delay_ms;
+    ed.latency.measured_reference_id = s->cfg.measured_reference_id;
+    ed.bt_profile_label = s->cfg.bt_profile_label;
+    ed.container_id = s->cfg.container_id;
+    ed.aep_id = s->cfg.aep_id;
     ed.last_error = s->last_error;
     d.endpoints.push_back(std::move(ed));
   }

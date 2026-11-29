@@ -10,7 +10,8 @@ All of the following tests were compiled with `-Wall -Wextra -Werror -fsanitize=
    - 600-second simulated hardware clock drift & mixed sample-rate ASRC (`+140 ppm @ 48 kHz` and `-185 ppm @ 44.1 kHz`, 0 underruns, 0 stall recoveries).
    - Multi-threaded concurrent 44.1 / 48 / 96 kHz render + Studio Transport + async WAV recording ring/writer thread (`rec_thread_`).
    - Independent WSOLA + resample pitch shifting (`0`, `+5st`, `-4st`, duration-invariant `1000.0 ms`) and independent `1.25x` speed scaling.
-   - Real mic acoustic calibration state machine (swept chirp emit, mic capture correlation measurement, honest silent-mic failure, and cancel).
+   - Real mic Reference+Target acoustic calibration state machine (`preparing_mic` -> `measuring_reference` -> `measuring_target` -> `measured`, O(N log N) FFT normalized cross-correlation, isolated probe routing, apply + undo snapshots, honest silent-mic failure, and cancel).
+   - `BluetoothDiscoveryManager` WinRT AEP JSON ingestion, `ContainerId` reconciliation across Win10 split A2DP/HFP vs Win11 unified endpoints, non-audio peripheral classification, and zero brand-name false positives.
    - Bluetooth 250 ms stall recovery with click-free crossfade and dynamic hotplug / Hands-Free flagging.
 
 2. **Priority 2 — Lyrics Core, Matching & Rate Limiting (`.build/core_test`)**
@@ -20,10 +21,13 @@ All of the following tests were compiled with `-Wall -Wextra -Werror -fsanitize=
    - Linkwitz-Riley 4th-order 150 Hz crossover + Mid-Side centre-vocal reduction and honest failure behavior.
    - Portable Windows SMTC JSON timing ingestion (`playing` interpolation, `paused`/`changing`/`stale`/`upd==0` freeze without inventing playback, `stopped`/`none`/track-change immediate lyric clearing, untimed `synced=false` safety, global + per-track offsets).
    - Local AI backend URL validation (loopback-only enforcement), Ollama & `llama.cpp` request/response parsing, offline `diagnostic_only`, clean unreachable fallback, and whitelisted repair enforcement.
-   - Localhost HTTP security (`127.0.0.1` bind, `Host` validation, `Origin`/`Sec-Fetch-Site` rejection, `X-Studio-Token` authentication, URL-encoded `%2e%2e` & sibling-prefix path traversal rejection, zero `innerHTML` in `ui/app.js`).
+   - Localhost HTTP security (`127.0.0.1` bind, `Host` validation, `Origin`/`Sec-Fetch-Site` rejection, 64-hex OS CSPRNG `X-Studio-Token` authentication, Reference+Target calibration routes, non-Windows Whisper 503 honesty, URL-encoded `%2e%2e` & sibling-prefix path traversal rejection, zero `innerHTML` in `ui/app.js`).
 
-4. **Windows x64 Cross-Compilation (`dist/AudioStudio.exe` & `dist/LIN4CRE-AudioStudio-win64.zip`)**
-   - Verified clean PE32+ x86-64 Windows GUI compilation (`subsystem=2`, `machine=0x8664`) linking WASAPI, AVRT, WinHTTP, GDI+, WinSock2, DWM, Shell32, and SAPI.
+4. **Headless Frontend UI Smoke Test (`tests/ui_smoke_test.mjs`)**
+   - Node.js + `jsdom` DOM verification across all 7 navigation tabs, incremental `#railDevicesList` checkbox focus preservation across polling, honest `"No active output"` / `"Disconnected"` / `"Rate unknown"` fallbacks, Reference+Target calibration selectors, Whisper Linux-unavailable notice, recording dropped-frame warning banner, and API error handling with 0 JS exceptions.
+
+5. **Windows x64 Cross-Compilation (`dist/AudioStudio.exe` & `dist/LIN4CRE-AudioStudio-win64.zip`) & Native Windows CI (`windows-latest`)**
+   - Verified clean PE32+ x86-64 Windows GUI compilation (`subsystem=2`, `machine=0x8664`, `-Wall -Wextra -Werror`) linking WASAPI, AVRT, WinHTTP, GDI+, WinSock2, DWM, Shell32, SAPI, `bthprops`, and `bcrypt`, plus GitHub Actions native Windows `scripts/build.ps1` + `--verify-windows` headless probe.
 
 ---
 

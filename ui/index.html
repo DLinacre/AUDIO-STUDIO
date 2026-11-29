@@ -309,21 +309,25 @@
               Scanning connected Bluetooth &amp; system audio endpoints...
             </div>
             <div class="bt-discovery-strip" style="margin-top:10px; display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end;">
-              <label style="min-width:190px;">Calibration Output
+              <label style="min-width:170px;">Reference Speaker
+                <select id="calRefSelect"></select>
+              </label>
+              <label style="min-width:170px;">Target Speaker
                 <select id="calTargetSelect"></select>
               </label>
-              <label style="min-width:190px;">Microphone Input
+              <label style="min-width:170px;">Microphone Input
                 <select id="calMicSelect"></select>
               </label>
-              <button class="btn btn-primary btn-sm" id="calibrateBtn">Measure Mic Offset</button>
+              <button class="btn btn-primary btn-sm" id="calibrateBtn">Measure Relative Delay</button>
               <button class="btn btn-ghost btn-sm" id="calCancelBtn">Cancel</button>
               <button class="btn btn-ghost btn-sm" id="calApplyBtn" disabled>Apply Measured Offset</button>
-              <span class="mono" id="calStatusText" style="flex:1 1 220px;">Calibration: idle (requires active microphone near speaker)</span>
+              <button class="btn btn-ghost btn-sm" id="calUndoBtn" disabled>Undo Offset</button>
+              <span class="mono" id="calStatusText" style="flex:1 1 240px;">Calibration: idle (requires active microphone near both speakers)</span>
             </div>
             <p class="hint" style="margin-top:10px;">
               Default DSP is <strong>Natural Flat Bypass (100% unity gain, Stereo L+R, Hearing Clarity OFF, Mono Blend OFF)</strong>.
               Hardware clock drift is continuously tracked via ASRC resampling across mixed sample rates.
-              Note: <em>System Loopback Mirror</em> captures the OS mix (cannot retroactively delay the OS primary path); use <em>Studio Transport</em> for single-clock multi-speaker delay alignment. Bluetooth stack driver latencies are estimates &mdash; use <em>Measure Mic Offset</em> for acoustic verification.
+              Note: <em>System Loopback Mirror</em> captures the OS mix (cannot retroactively delay the OS primary path); use <em>Studio Transport</em> for single-clock multi-speaker delay alignment. Bluetooth stack latencies are unknown unless measured acoustically via <em>Measure Relative Delay</em> or entered manually.
             </p>
           </div>
           <div id="endpointsContainer" class="stack"></div>
@@ -428,17 +432,33 @@
                 <button class="btn btn-primary" id="recStartBtn">Start WAV Recording</button>
                 <button class="btn btn-ghost" id="recStopBtn">Stop Recording</button>
               </div>
+              <div class="hint hidden" id="recordingDropWarning" style="color:var(--err); margin-top:8px;"></div>
             </div>
 
             <div class="card">
               <div class="card-head">
-                <h2>Vocal Reduction Notice</h2>
+                <h2>Vocal Reduction &amp; Local Whisper</h2>
               </div>
               <p class="hint">
                 Audio Studio's built-in karaoke processor performs <strong>Centre-Vocal Reduction (Linkwitz-Riley 150 Hz crossover + Mid-Side suppression + RMS compensation)</strong>.
                 It preserves bass punch and never silently copies original audio if processing fails. It is honestly labeled as centre-vocal reduction, not AI stem separation.
               </p>
               <p class="hint">Import a local WAV/MP3/FLAC file in <strong>Music Library</strong> and click <em>Create Instrumental</em> to generate a synchronized instrumental stem.</p>
+              <hr style="border-color:rgba(255,255,255,0.08); margin:12px 0;" />
+              <h3 style="margin:0 0 6px 0; font-size:0.95rem;">Local Offline Whisper Transcription (Optional)</h3>
+              <div class="hint" id="whisperStatusText">Checking local whisper.cpp configuration...</div>
+              <div class="form-grid" style="margin-top:8px;">
+                <label>whisper-cli.exe Path
+                  <input type="text" id="whisperExeInput" placeholder="C:\Tools\whisper\whisper-cli.exe" />
+                </label>
+                <label>GGML Model Path
+                  <input type="text" id="whisperModelInput" placeholder="C:\Tools\whisper\ggml-base.bin" />
+                </label>
+              </div>
+              <div class="btn-row" style="margin-top:10px;">
+                <button class="btn btn-ghost btn-sm" id="whisperSaveBtn">Save Whisper Paths</button>
+                <button class="btn btn-primary btn-sm" id="whisperTranscribeBtn">Transcribe Active Track (Unverified Draft)</button>
+              </div>
             </div>
           </div>
         </section>

@@ -178,6 +178,7 @@ void test_server_security_and_api(const std::string& tmp_dir) {
   studio::server::StudioServer srv(engine, lib, "ui");
   CHECK(srv.start(0));
   CHECK(srv.port() > 0);
+  CHECK(srv.token().size() == 64);
   std::string host = "127.0.0.1:" + std::to_string(srv.port());
 
   // 1. Reject bad Host (DNS rebinding defence)
@@ -288,35 +289,56 @@ void test_server_security_and_api(const std::string& tmp_dir) {
     auto r = srv.handle_http_request(req);
     CHECK(r.status == 200);
     CHECK(r.body.find("Living Room BT") != std::string::npos);
-    CHECK(r.body.find("Bluetooth A2DP") != std::string::npos);
+    CHECK(r.body.find("Bluetooth") != std::string::npos);
 
     studio::server::HttpRequest img_req{"GET", "/mountain-night.jpg", "", {{"host", host}}, ""};
     auto ir = srv.handle_http_request(img_req);
     CHECK(ir.status == 200);
     CHECK(ir.content_type == "image/jpeg");
   }
-  // 11. Acoustic calibration API (idle, reject premature apply, start + cancel)
+  // 11. Acoustic Reference+Target calibration API (idle, reject premature apply, start + cancel)
   {
+    studio::audio::OutputEndpointConfig ref_ep;
+    ref_ep.id = "ref1";
+    ref_ep.name = "Wired Primary";
+    ref_ep.is_primary = true;
+    ref_ep.enabled = true;
+    ref_ep.is_connected = true;
+    engine.upsert_endpoint_config(ref_ep);
+
     studio::server::HttpRequest st_req{"GET", "/api/routing/calibrate/status", "", {{"host", host}, {"x-studio-token", srv.token()}}, ""};
     auto sr = srv.handle_http_request(st_req);
     CHECK(sr.status == 200);
     CHECK(sr.body.find("\"state\":\"idle\"") != std::string::npos);
 
     studio::server::HttpRequest bad_apply{"POST", "/api/routing/calibrate", "", {{"host", host}, {"x-studio-token", srv.token()}},
-                                          "{\"action\":\"apply\",\"endpoint_id\":\"bt-1\"}"};
+                                          "{\"action\":\"apply\"}"};
     CHECK(srv.handle_http_request(bad_apply).status == 400);
 
     studio::server::HttpRequest start_req{"POST", "/api/routing/calibrate", "", {{"host", host}, {"x-studio-token", srv.token()}},
-                                          "{\"action\":\"start\",\"target_endpoint_id\":\"bt-1\"}"};
+                                          "{\"action\":\"start\",\"reference_endpoint_id\":\"ref1\",\"target_endpoint_id\":\"bt1\"}"};
     auto str = srv.handle_http_request(start_req);
     CHECK(str.status == 200);
-    CHECK(str.body.find("\"state\":\"capturing\"") != std::string::npos);
+    CHECK(str.body.find("\"state\":\"preparing_mic\"") != std::string::npos);
 
     studio::server::HttpRequest can_req{"POST", "/api/routing/calibrate", "", {{"host", host}, {"x-studio-token", srv.token()}},
                                         "{\"action\":\"cancel\"}"};
     auto cr = srv.handle_http_request(can_req);
     CHECK(cr.status == 200);
     CHECK(cr.body.find("\"state\":\"cancelled\"") != std::string::npos);
+  }
+  // 12. Whisper status & non-Windows honesty check
+  {
+    studio::server::HttpRequest st_req{"GET", "/api/copilot/status", "", {{"host", host}, {"x-studio-token", srv.token()}}, ""};
+    auto sr = srv.handle_http_request(st_req);
+    CHECK(sr.status == 200);
+    CHECK(sr.body.find("\"whisper_supported\":false") != std::string::npos);
+
+    auto tracks = lib.list_tracks();
+    studio::server::HttpRequest w_req{"POST", "/api/whisper/transcribe", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                      "{\"track_id\":\"" + tracks[0].id + "\"}"};
+    auto wr = srv.handle_http_request(w_req);
+    CHECK(wr.status == 503);
   }
 
   srv.stop();

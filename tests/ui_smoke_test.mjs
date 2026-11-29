@@ -33,6 +33,11 @@ let currentStatePayload = {
   engine_errors: 0,
   recording_active: false,
   recording_dropped_frames: 0,
+  bluetooth_adapter: "enabled",
+  bluetooth_peripherals: [
+    { aep_id: "aep-1", name: "Living Room BT Speaker", link_state: "connected", kind: "audio_output", is_paired: true, render_endpoint_ids: ["ep-bt-2"] },
+    { aep_id: "aep-2", name: "MX Master 3", link_state: "connected", kind: "other_peripheral", is_paired: true, render_endpoint_ids: [] }
+  ],
   spectrum: new Array(32).fill(0.1),
   mic_enabled: false,
   mic_note: "--",
@@ -48,9 +53,14 @@ let currentStatePayload = {
   },
   calibration: {
     state: "idle",
+    phase: "idle",
     valid: false,
     delay_ms: 0,
+    reference_arrival_ms: 0,
+    target_arrival_ms: 0,
     peak_correlation: 0,
+    applied: false,
+    can_undo: false,
     message: "Idle"
   },
   endpoints: [
@@ -70,8 +80,12 @@ let currentStatePayload = {
       buffer_depth_ms: 20.0,
       resampling_ratio: 1.0,
       endpoint_latency_ms: 10.0,
+      hardware_latency_ms: 4.5,
       bluetooth_latency_ms: 0.0,
+      bt_latency_source: "none",
       user_offset_ms: 0.0,
+      measured_delay_valid: false,
+      measured_relative_delay_ms: 0.0,
       total_delay_ms: 10.0,
       applied_delay_ms: 0.0,
       underruns: 0,
@@ -95,8 +109,12 @@ let currentStatePayload = {
       buffer_depth_ms: 30.0,
       resampling_ratio: 0.99998,
       endpoint_latency_ms: 24.0,
+      hardware_latency_ms: -1.0,
       bluetooth_latency_ms: 0.0,
+      bt_latency_source: "none",
       user_offset_ms: 0.0,
+      measured_delay_valid: true,
+      measured_relative_delay_ms: 92.4,
       total_delay_ms: 24.0,
       applied_delay_ms: 0.0,
       underruns: 0,
@@ -185,7 +203,7 @@ window.fetch = async (url, opts = {}) => {
     return makeJsonResponse({ ok: true, track_id: "trk-1", track_offset_ms: 0, active_index: 0, lines: [{ t_ms: 0, text: "Hello world" }] });
   }
   if (u.startsWith("/api/copilot/status")) {
-    return makeJsonResponse({ ok: true, backend: "deterministic", endpoint: "", model: "", ollama_reachable: false, llama_cpp_reachable: false, speech_available: false });
+    return makeJsonResponse({ ok: true, backend: "deterministic", endpoint: "", model: "", ollama_reachable: false, llama_cpp_reachable: false, speech_available: false, whisper_supported: false, whisper_configured: false, whisper_exe_path: "", whisper_model_path: "" });
   }
   if (u.startsWith("/api/copilot/ask")) {
     return makeJsonResponse({ ok: true, model_used: "deterministic", answer: "All good.", diagnostic_summary: "48kHz", suggested_actions: [] });
@@ -263,10 +281,38 @@ window.document.getElementById("modeLoopbackBtn").click();
 await wait(30);
 assert.equal(errors.length, 0, `Unhandled error after injected API failure:\n${errors.join("\n")}`);
 
-// 8. Exercise scan button, diagnostic export, copilot ask
+// 8. Verify Reference+Target calibration selectors, Whisper Linux honesty, & recording drop warning
+const calRef = window.document.getElementById("calRefSelect");
+const calTgt = window.document.getElementById("calTargetSelect");
+assert(calRef && calRef.options.length === 2, "Expected 2 speakers in #calRefSelect");
+assert(calTgt && calTgt.options.length === 2, "Expected 2 speakers in #calTargetSelect");
+assert(window.document.getElementById("whisperStatusText").textContent.includes("Unavailable on Linux"));
+
+currentStatePayload.recording_dropped_frames = 128;
+currentStatePayload.calibration = {
+  state: "measured",
+  phase: "measured",
+  valid: true,
+  delay_ms: 92.4,
+  reference_arrival_ms: 20.0,
+  target_arrival_ms: 112.4,
+  peak_correlation: 0.88,
+  recommended_delay_endpoint_id: "ep-wired-1",
+  recommended_delay_ms: 92.4,
+  applied: false,
+  can_undo: true,
+  message: "Measured"
+};
+await window.refreshState();
+assert(!window.document.getElementById("recordingDropWarning").classList.contains("hidden"));
+assert(!window.document.getElementById("calApplyBtn").disabled);
+assert(!window.document.getElementById("calUndoBtn").disabled);
+
+// 9. Exercise scan button, diagnostic export, copilot ask, whisper save
 window.document.getElementById("scanDevicesBtn").click();
 window.document.getElementById("exportDiagBtn").click();
 window.document.getElementById("copilotAskBtn").click();
+window.document.getElementById("whisperSaveBtn").click();
 await wait(50);
 
 assert.equal(errors.length, 0, `Errors detected during UI smoke test:\n${errors.join("\n")}`);
