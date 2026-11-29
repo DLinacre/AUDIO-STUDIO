@@ -1,0 +1,422 @@
+#include "../src/audio/dsp.h"
+#include "../src/audio/engine.h"
+#include "../src/audio/formats.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+
+using namespace studio::audio;
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+void write_test_wav_pcm16(const std::string& path,
+                          uint32_t sr,
+                          const std::vector<float>& stereo) {
+  FILE* f = std::fopen(path.c_str(), "wb");
+  assert(f != nullptr);
+  uint32_t frames = static_cast<uint32_t>(stereo.size() / 2);
+  uint32_t data_bytes = frames * 4;
+  uint32_t riff_size = 36 + data_bytes;
+  uint16_t audio_fmt = 1;
+  uint16_t channels = 2;
+  uint32_t byte_rate = sr * 4;
+  uint16_t block_align = 4;
+  uint16_t bits = 16;
+
+  std::fwrite("RIFF", 1, 4, f);
+  std::fwrite(&riff_size, 4, 1, f);
+  std::fwrite("WAVEfmt ", 1, 8, f);
+  uint32_t fmt_size = 16;
+  std::fwrite(&fmt_size, 4, 1, f);
+  std::fwrite(&audio_fmt, 2, 1, f);
+  std::fwrite(&channels, 2, 1, f);
+  std::fwrite(&sr, 4, 1, f);
+  std::fwrite(&byte_rate, 4, 1, f);
+  std::fwrite(&block_align, 2, 1, f);
+  std::fwrite(&bits, 2, 1, f);
+  std::fwrite("data", 1, 4, f);
+  std::fwrite(&data_bytes, 4, 1, f);
+
+  std::vector<int16_t> pcm(stereo.size());
+  for (size_t i = 0; i < stereo.size(); ++i) {
+    float c = std::clamp(stereo[i], -1.0f, 1.0f);
+    pcm[i] = static_cast<int16_t>(std::lround(c * 32767.0f));
+  }
+  std::fwrite(pcm.data(), sizeof(int16_t), pcm.size(), f);
+  std::fclose(f);
+}
+
+void test_format_conversions() {
+  std::printf("[TEST] Format conversions (PCM16, PCM24, PCM32, Float32, 5.1 surround)...\n");
+  constexpr size_t N = 256;
+  std::vector<float> src(N * 2);
+  for (size_t i = 0; i < N; ++i) {
+    src[i * 2] = 0.7f * std::sin(2.0f * static_cast<float>(kPi) * i / 32.0f);
+    src[i * 2 + 1] = -0.5f * std::cos(2.0f * static_cast<float>(kPi) * i / 48.0f);
+  }
+
+  for (SampleFormat sf : {SampleFormat::Pcm16, SampleFormat::Pcm24, SampleFormat::Pcm32, SampleFormat::Float32}) {
+    AudioFormat fmt;
+    fmt.sample_rate = 48000;
+    fmt.channels = 2;
+    fmt.format = sf;
+    fmt.bits_per_sample = (sf == SampleFormat::Pcm16) ? 16 : (sf == SampleFormat::Pcm24 ? 24 : 32);
+    fmt.valid_bits_per_sample = fmt.bits_per_sample;
+    assert(fmt.is_valid());
+
+    std::vector<uint8_t> raw(N * fmt.block_align());
+    std::vector<float> dst(N * 2);
+    assert(convert_from_stereo_float(src.data(), N, fmt, raw.data()));
+    assert(convert_to_stereo_float(raw.data(), N, fmt, dst.data()));
+
+    double max_err = 0.0;
+    for (size_t i = 0; i < N * 2; ++i) {
+      max_err = std::max(max_err, static_cast<double>(std::abs(src[i] - dst[i])));
+    }
+    double tol = (sf == SampleFormat::Pcm16) ? 1e-4 : 1e-6;
+    assert(max_err < tol);
+  }
+
+  // Test 5.1 WAVEFORMATEXTENSIBLE downmix
+  AudioFormat fmt51;
+  fmt51.sample_rate = 48000;
+  fmt51.channels = 6;
+  fmt51.bits_per_sample = 32;
+  fmt51.valid_bits_per_sample = 32;
+  fmt51.format = SampleFormat::Float32;
+  fmt51.is_extensible = true;
+  fmt51.channel_mask = kSpeakerFrontLeft | kSpeakerFrontRight | kSpeakerFrontCenter |
+                       kSpeakerLowFrequency | kSpeakerBackLeft | kSpeakerBackRight;
+  std::vector<float> in51(6, 0.0f);
+  in51[0] = 0.4f;  // FL
+  in51[1] = -0.3f; // FR
+  in51[2] = 0.2f;  // FC -> contributes 0.2 * 0.7071 to both L and R
+  in51[3] = 0.9f;  // LFE (omitted from stereo fold)
+  std::vector<float> out2(2, 0.0f);
+  assert(convert_to_stereo_float(reinterpret_cast<const uint8_t*>(in51.data()), 1, fmt51, out2.data()));
+  assert(std::abs(out2[0] - (0.4f + 0.2f * 0.70710678f)) < 1e-5f);
+  assert(std::abs(out2[1] - (-0.3f + 0.2f * 0.70710678f)) < 1e-5f);
+}
+
+void test_natural_bypass_and_channel_modes() {
+  std::printf("[TEST] Natural unity-gain bypass, stereo separation, & channel routing...\n");
+  ContinuousResampler res(32768);
+  res.reset(48000.0);
+
+  constexpr size_t N = 2048;
+  std::vector<float> in(N * 2);
+  for (size_t i = 0; i < N; ++i) {
+    in[i * 2] = 0.6f * std::sin(2.0f * static_cast<float>(kPi) * 1000.0f * i / 48000.0f);
+    in[i * 2 + 1] = 0.0f;  // Right channel strictly silent!
+  }
+  res.push(in.data(), N);
+
+  SpeakerDspConfig cfg;  // Default: bypass=true, volume=1.0, clarity=Off, Stereo
+  assert(cfg.bypass == true);
+  assert(cfg.clarity == ClarityPreset::Off);
+  assert(cfg.channel_mode == ChannelMode::Stereo);
+
+  std::vector<float> out(1024 * 2);
+  assert(res.render(out.data(), 1024, 1.0, cfg));
+
+  // Verify zero crosstalk on Right channel and near-exact fidelity on Left channel
+  double max_l_err = 0.0, max_r_leak = 0.0;
+  for (size_t i = 4; i < 1020; ++i) {
+    max_l_err = std::max(max_l_err, static_cast<double>(std::abs(out[i * 2] - in[i * 2])));
+    max_r_leak = std::max(max_r_leak, static_cast<double>(std::abs(out[i * 2 + 1])));
+  }
+  assert(max_l_err < 1e-5);
+  assert(max_r_leak < 1e-6);
+
+  // Test LeftOnly mode copies L to R
+  cfg.bypass = false;
+  cfg.channel_mode = ChannelMode::LeftOnly;
+  std::vector<float> out_l(256 * 2);
+  assert(res.render(out_l.data(), 256, 1.0, cfg));
+  for (size_t i = 10; i < 250; ++i) {
+    assert(std::abs(out_l[i * 2] - out_l[i * 2 + 1]) < 1e-5f);
+    assert(std::abs(out_l[i * 2]) > 0.0f || std::abs(out_l[i * 2 + 1]) == 0.0f);
+  }
+}
+
+void test_long_duration_clock_drift_and_mixed_rates() {
+  std::printf("[TEST] Long-duration (600s) hardware clock drift (+140 ppm / -185 ppm) & 44.1->48kHz ASRC...\n");
+
+  // Simulate 600 seconds (10 minutes!) of 48 kHz input audio mirrored to two drifting endpoints:
+  // Endpoint A: 48 kHz + 140 ppm crystal error
+  // Endpoint B: 44.1 kHz - 185 ppm crystal error
+  constexpr uint32_t src_sr = 48000;
+  constexpr uint32_t out_a_sr = 48000;
+  constexpr uint32_t out_b_sr = 44100;
+
+  AudioEngine engine;
+  AudioFormat cap_fmt;
+  cap_fmt.sample_rate = src_sr;
+  cap_fmt.channels = 2;
+  cap_fmt.bits_per_sample = 32;
+  cap_fmt.format = SampleFormat::Float32;
+  engine.update_primary_capture_info("primary", "Wired Primary", cap_fmt, 10.0);
+
+  OutputEndpointConfig ep_a;
+  ep_a.id = "spk_a";
+  ep_a.name = "USB DAC (+140ppm)";
+  ep_a.enabled = true;
+  ep_a.dsp.bypass = true;
+  engine.upsert_endpoint_config(ep_a);
+
+  OutputEndpointConfig ep_b;
+  ep_b.id = "spk_b";
+  ep_b.name = "Bluetooth Speaker (-185ppm @ 44.1k)";
+  ep_b.enabled = true;
+  ep_b.is_bluetooth = true;
+  ep_b.dsp.bypass = true;
+  engine.upsert_endpoint_config(ep_b);
+
+  AudioFormat fmt_a = cap_fmt;
+  AudioFormat fmt_b = cap_fmt;
+  fmt_b.sample_rate = out_b_sr;
+
+  constexpr double sim_seconds = 600.0;
+  constexpr double step_s = 0.010;  // 10 ms per tick -> 60,000 ticks
+  constexpr int total_ticks = static_cast<int>(sim_seconds / step_s);
+
+  double cap_phase_frames = 0.0;
+  double a_clock_accum = 0.0;
+  double b_clock_accum = 0.0;
+  uint64_t total_cap_samples = 0;
+
+  constexpr double a_drift = 1.0 + 140.0e-6;
+  constexpr double b_drift = 1.0 - 185.0e-6;
+
+  std::vector<float> cap_buf;
+  std::vector<float> out_a_buf;
+  std::vector<float> out_b_buf;
+
+  float prev_a_l = 0.0f;
+  float max_step_jump_a = 0.0f;
+  uint64_t steady_underruns_a = 0;
+  uint64_t steady_underruns_b = 0;
+
+  for (int tick = 0; tick < total_ticks; ++tick) {
+    uint64_t qpc_ns = static_cast<uint64_t>(tick + 1) * 10000000ULL;
+
+    // Primary captures exact nominal 480 frames per 10 ms
+    size_t cap_frames = 480;
+    cap_buf.resize(cap_frames * 2);
+    for (size_t i = 0; i < cap_frames; ++i) {
+      double t = static_cast<double>(total_cap_samples + i) / static_cast<double>(src_sr);
+      float s = static_cast<float>(0.5 * std::sin(2.0 * kPi * 440.0 * t));
+      cap_buf[i * 2] = s;
+      cap_buf[i * 2 + 1] = s;
+    }
+    total_cap_samples += cap_frames;
+    cap_phase_frames += cap_frames;
+
+    engine.push_primary_clock_sample(static_cast<uint64_t>(cap_phase_frames), src_sr, qpc_ns);
+    engine.push_loopback_audio(reinterpret_cast<const uint8_t*>(cap_buf.data()),
+                               cap_frames, cap_fmt, false, qpc_ns);
+
+    // Endpoint A consumes at 48000 * (1 + 140 ppm)
+    a_clock_accum += out_a_sr * step_s * a_drift;
+    size_t pull_a = static_cast<size_t>(std::floor(a_clock_accum));
+    a_clock_accum -= pull_a;
+    out_a_buf.resize(pull_a * 2);
+    bool silent_a = false;
+    engine.update_endpoint_runtime("spk_a", EndpointState::Active, fmt_a, 10.0,
+                                   static_cast<uint64_t>((tick + 1) * out_a_sr * step_s * a_drift),
+                                   out_a_sr, qpc_ns, 5.0);
+    engine.pull_endpoint_audio("spk_a", pull_a, step_s,
+                               reinterpret_cast<uint8_t*>(out_a_buf.data()), fmt_a, &silent_a);
+
+    // Endpoint B consumes at 44100 * (1 - 185 ppm)
+    b_clock_accum += out_b_sr * step_s * b_drift;
+    size_t pull_b = static_cast<size_t>(std::floor(b_clock_accum));
+    b_clock_accum -= pull_b;
+    out_b_buf.resize(pull_b * 2);
+    bool silent_b = false;
+    engine.update_endpoint_runtime("spk_b", EndpointState::Active, fmt_b, 20.0,
+                                   static_cast<uint64_t>((tick + 1) * out_b_sr * step_s * b_drift),
+                                   out_b_sr, qpc_ns, 8.0);
+    engine.pull_endpoint_audio("spk_b", pull_b, step_s,
+                               reinterpret_cast<uint8_t*>(out_b_buf.data()), fmt_b, &silent_b);
+
+    // After first 2 seconds of lock-in, verify waveform continuity (no clicks!)
+    if (tick == 200) {
+      auto d0 = engine.get_diagnostics();
+      steady_underruns_a = d0.endpoints[0].underruns;
+      steady_underruns_b = d0.endpoints[1].underruns;
+      prev_a_l = out_a_buf.back();
+    } else if (tick > 200) {
+      for (size_t i = 0; i < pull_a; ++i) {
+        float cur = out_a_buf[i * 2];
+        float diff = std::abs(cur - prev_a_l);
+        max_step_jump_a = std::max(max_step_jump_a, diff);
+        prev_a_l = cur;
+      }
+    }
+  }
+
+  auto diag = engine.get_diagnostics();
+  assert(diag.endpoints.size() == 2);
+  const auto& da = diag.endpoints[0];
+  const auto& db = diag.endpoints[1];
+
+  std::printf("  -> spk_a: drift=%.1f ppm (exp +140), buf=%.2f ms, ratio=%.6f, underruns=%llu, recoveries=%llu, max_jump=%.5f\n",
+              da.drift_ppm, da.buffer_depth_ms, da.resampling_ratio,
+              static_cast<unsigned long long>(da.underruns - steady_underruns_a),
+              static_cast<unsigned long long>(da.recovery_events),
+              max_step_jump_a);
+  std::printf("  -> spk_b: drift=%.1f ppm (exp -185), buf=%.2f ms, ratio=%.6f, underruns=%llu, recoveries=%llu\n",
+              db.drift_ppm, db.buffer_depth_ms, db.resampling_ratio,
+              static_cast<unsigned long long>(db.underruns - steady_underruns_b),
+              static_cast<unsigned long long>(db.recovery_events));
+  std::fflush(stdout);
+
+  assert(std::abs(da.drift_ppm - 140.0) < 5.0);
+  assert(std::abs(db.drift_ppm - (-185.0)) < 5.0);
+  // Zero total underruns (even at startup!) and zero packet drops over 10 minutes!
+  assert(da.underruns == 0);
+  assert(db.underruns == 0);
+  assert(da.recovery_events == 0);
+  assert(db.recovery_events == 0);
+  // Analytical max step for 0.5*sin(2*pi*440/48000) is ~0.0288; any click would exceed 0.04!
+  assert(max_step_jump_a < 0.04f);
+  // After 10ms pull, resampler holds ~(20 - 5) = 15 ms, plus hw_padding
+  assert(std::abs((da.buffer_depth_ms - 5.0) - 15.0) < 0.8);
+  assert(std::abs((db.buffer_depth_ms - 8.0) - 15.0) < 0.8);
+}
+
+void test_acoustic_calibration_cross_correlation() {
+  std::printf("[TEST] Acoustic cross-correlation delay measurement (+67.5 ms + noise)...\n");
+  constexpr uint32_t sr = 48000;
+  std::vector<float> probe = AcousticCalibrator::generate_probe(sr, 0.35);
+
+  double true_delay_ms = 67.5;
+  size_t lag_samples = static_cast<size_t>(std::llround(true_delay_ms * sr / 1000.0));
+  std::vector<float> recorded(lag_samples + probe.size() + 4800, 0.0f);
+
+  std::mt19937 rng(12345);
+  std::normal_distribution<float> noise(0.0f, 0.04f);
+  for (size_t i = 0; i < recorded.size(); ++i) recorded[i] = noise(rng);
+  for (size_t i = 0; i < probe.size(); ++i) recorded[lag_samples + i] += probe[i] * 0.7f;
+
+  CalibrationResult res = AcousticCalibrator::measure_delay(probe, recorded, sr, 400.0, 0.35);
+  std::printf("  -> measured=%.2f ms (true=%.2f ms), corr=%.3f\n",
+              res.delay_ms, true_delay_ms, res.peak_correlation);
+  assert(res.valid);
+  assert(std::abs(res.delay_ms - true_delay_ms) < 0.15);
+  assert(res.peak_correlation > 0.75);
+}
+
+void test_studio_transport_karaoke_and_pitch() {
+  std::printf("[TEST] Studio Transport single-clock dual-stem, WAV recording, FFT & YIN pitch...\n");
+  constexpr uint32_t sr = 48000;
+  constexpr size_t frames = sr * 2;
+  std::vector<float> orig(frames * 2);
+  std::vector<float> inst(frames * 2);
+  for (size_t i = 0; i < frames; ++i) {
+    double t = static_cast<double>(i) / sr;
+    orig[i * 2] = orig[i * 2 + 1] = static_cast<float>(0.4 * std::sin(2.0 * kPi * 440.0 * t));
+    inst[i * 2] = inst[i * 2 + 1] = static_cast<float>(0.4 * std::sin(2.0 * kPi * 220.0 * t));
+  }
+  const std::string orig_wav = "/tmp/test_orig.wav";
+  const std::string inst_wav = "/tmp/test_inst.wav";
+  const std::string rec_wav = "/tmp/test_rec.wav";
+  write_test_wav_pcm16(orig_wav, sr, orig);
+  write_test_wav_pcm16(inst_wav, sr, inst);
+
+  AudioEngine engine;
+  engine.set_mode(EngineMode::StudioTransport);
+  OutputEndpointConfig spk;
+  spk.id = "main";
+  spk.name = "Main";
+  spk.enabled = true;
+  spk.dsp.bypass = true;
+  engine.upsert_endpoint_config(spk);
+
+  AudioFormat fmt;
+  fmt.sample_rate = sr;
+  fmt.channels = 2;
+  fmt.bits_per_sample = 32;
+  fmt.format = SampleFormat::Float32;
+  engine.update_endpoint_runtime("main", EndpointState::Active, fmt, 10.0, 0, sr, 1000000, 0.0);
+
+  assert(engine.load_track("t1", "Test Song", orig_wav, inst_wav));
+  engine.set_vocal_mix(VocalMixMode::CentreVocalReduced, 0.0f);
+  engine.set_mic_enabled(true);
+  engine.set_mic_params(MicFxMode::Clean, 1.0f, 0.0f, 0.0f);
+  assert(engine.start_recording(rec_wav));
+
+  // Feed 440 Hz (A4) vocal into mic processor + YIN detector
+  std::vector<float> mic_mono(2048);
+  for (size_t i = 0; i < mic_mono.size(); ++i) {
+    double t = static_cast<double>(i) / sr;
+    mic_mono[i] = static_cast<float>(0.3 * std::sin(2.0 * kPi * 440.0 * t));
+  }
+  engine.push_mic_audio(mic_mono.data(), mic_mono.size());
+
+  engine.transport_play();
+  for (int i = 0; i < 25; ++i) {
+    engine.step_studio_transport(480, static_cast<uint64_t>(i + 1) * 10000000ULL);
+    std::vector<float> pulled(480 * 2);
+    bool silent = false;
+    engine.pull_endpoint_audio("main", 480, 0.01,
+                               reinterpret_cast<uint8_t*>(pulled.data()), fmt, &silent);
+  }
+  engine.stop_recording();
+
+  auto diag = engine.get_diagnostics();
+  std::printf("  -> transport_pos=%.1f ms, mic_pitch=%.2f Hz (%s), receiving=%d\n",
+              diag.transport_pos_ms, diag.mic_pitch.frequency_hz,
+              diag.mic_pitch.note_name.c_str(), diag.receiving_audio ? 1 : 0);
+
+  assert(diag.transport_loaded);
+  assert(diag.transport_pos_ms > 200.0 && diag.transport_pos_ms < 300.0);
+  assert(diag.mic_pitch.voiced);
+  assert(std::abs(diag.mic_pitch.frequency_hz - 440.0f) < 2.0f);
+  assert(diag.mic_pitch.note_name == "A4");
+  assert(diag.receiving_audio);
+
+  // Verify recorded WAV is readable and non-empty
+  std::vector<float> rec_decoded;
+  assert(decode_audio_file(rec_wav, sr, rec_decoded));
+  assert(rec_decoded.size() == 25 * 480 * 2);
+}
+
+void test_bluetooth_stall_recovery() {
+  std::printf("[TEST] Bluetooth 250ms stall recovery with smooth crossfade...\n");
+  ContinuousResampler res(65536);
+  res.reset(48000.0);
+
+  std::vector<float> buf(480 * 2, 0.25f);
+  // Push 400 ms of audio (exceeds recovery threshold when target is 12ms)
+  for (int i = 0; i < 40; ++i) res.push(buf.data(), 480);
+  assert(res.buffered_frames() > 15000.0);
+  res.seek_buffered_delay(576.0);  // recover smoothly back to 12 ms
+  assert(res.recovery_count() == 1);
+  assert(std::abs(res.buffered_frames() - 576.0) < 1.0);
+
+  SpeakerDspConfig cfg;
+  std::vector<float> out(480 * 2);
+  assert(res.render(out.data(), 480, 1.0, cfg));
+}
+
+}  // namespace
+
+int main() {
+  test_format_conversions();
+  test_natural_bypass_and_channel_modes();
+  test_long_duration_clock_drift_and_mixed_rates();
+  test_acoustic_calibration_cross_correlation();
+  test_studio_transport_karaoke_and_pitch();
+  test_bluetooth_stall_recovery();
+  std::printf("ALL AUDIO ENGINE TESTS PASSED!\n");
+  return 0;
+}

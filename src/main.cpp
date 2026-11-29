@@ -1,0 +1,338 @@
+#include "audio/engine.h"
+#include "audio/wasapi_backend.h"
+#include "library/library.h"
+#include "server/studio_server.h"
+#include "win/desktop_lyrics.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace {
+std::atomic<bool> g_quit{false};
+
+void signal_handler(int) {
+  g_quit.store(true);
+}
+
+std::string resolve_exe_dir(const char* argv0) {
+#ifdef _WIN32
+  wchar_t buf[MAX_PATH]{};
+  DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+  if (len > 0) {
+    return fs::path(buf).parent_path().string();
+  }
+#endif
+  if (argv0 && *argv0) {
+    std::error_code ec;
+    fs::path p = fs::weakly_canonical(fs::path(argv0), ec);
+    if (!ec && p.has_parent_path()) return p.parent_path().string();
+  }
+  return fs::current_path().string();
+}
+
+std::string default_data_dir() {
+#ifdef _WIN32
+  const char* appdata = std::getenv("LOCALAPPDATA");
+  if (appdata && *appdata) {
+    return (fs::path(appdata) / "LIN4CRE" / "AudioStudio").string();
+  }
+#else
+  const char* home = std::getenv("HOME");
+  if (home && *home) {
+    return (fs::path(home) / ".local" / "share" / "lin4cre-audio-studio").string();
+  }
+#endif
+  return (fs::current_path() / "studio_data").string();
+}
+
+std::string find_asset_path(const std::string& exe_dir, const std::string& rel) {
+  std::error_code ec;
+  fs::path p1 = fs::path(exe_dir) / rel;
+  if (fs::exists(p1, ec)) return p1.string();
+  fs::path p2 = fs::current_path() / rel;
+  if (fs::exists(p2, ec)) return p2.string();
+  return p1.string();
+}
+
+#ifdef _WIN32
+constexpr UINT WM_TRAYICON = WM_APP + 42;
+constexpr UINT ID_TRAY_OPEN = 1001;
+constexpr UINT ID_TRAY_PAUSE = 1002;
+constexpr UINT ID_TRAY_TEST_TONE = 1003;
+constexpr UINT ID_TRAY_REATTACH = 1004;
+constexpr UINT ID_TRAY_QUIT = 1005;
+
+struct TrayState {
+  studio::audio::AudioEngine* engine = nullptr;
+  studio::win::DesktopLyricsManager* desktop = nullptr;
+  std::string ui_url;
+  NOTIFYICONDATAW nid{};
+};
+
+void launch_studio_window(const std::string& url) {
+  std::wstring wurl = ytl::utf8_to_wide(url);
+  const wchar_t* edge_paths[] = {
+      L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      L"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  };
+  for (const wchar_t* edge : edge_paths) {
+    if (GetFileAttributesW(edge) != INVALID_FILE_ATTRIBUTES) {
+      std::wstring args = L"--app=\"" + wurl + L"\" --window-size=1280,840";
+      HINSTANCE r = ShellExecuteW(nullptr, L"open", edge, args.c_str(), nullptr, SW_SHOWNORMAL);
+      if (reinterpret_cast<INT_PTR>(r) > 32) return;
+    }
+  }
+  ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* st = reinterpret_cast<TrayState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_TRAYICON:
+      if (lp == WM_LBUTTONDBLCLK && st) {
+        launch_studio_window(st->ui_url);
+      } else if (lp == WM_RBUTTONUP && st) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        HMENU menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, L"Open LIN4CRE Audio Studio");
+        AppendMenuW(menu, MF_STRING, ID_TRAY_PAUSE,
+                    (st->engine && st->engine->is_paused()) ? L"Resume Audio Engine" : L"Pause Audio Engine");
+        AppendMenuW(menu, MF_STRING, ID_TRAY_TEST_TONE, L"Play Sync Test Chime");
+        AppendMenuW(menu, MF_STRING, ID_TRAY_REATTACH, L"Retry Desktop Lyrics Attach");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, L"Quit Audio Studio");
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+        DestroyMenu(menu);
+      }
+      return 0;
+    case WM_COMMAND:
+      if (st) {
+        switch (LOWORD(wp)) {
+          case ID_TRAY_OPEN:
+            launch_studio_window(st->ui_url);
+            break;
+          case ID_TRAY_PAUSE:
+            if (st->engine) st->engine->set_paused(!st->engine->is_paused());
+            break;
+          case ID_TRAY_TEST_TONE:
+            if (st->engine) st->engine->trigger_sync_test_tone();
+            break;
+          case ID_TRAY_REATTACH:
+            if (st->desktop) st->desktop->retry_attach();
+            break;
+          case ID_TRAY_QUIT:
+            g_quit.store(true);
+            PostQuitMessage(0);
+            break;
+          default: break;
+        }
+      }
+      return 0;
+    case WM_QUERYENDSESSION:
+      return TRUE;
+    case WM_ENDSESSION:
+      if (wp) {
+        g_quit.store(true);
+        PostQuitMessage(0);
+      }
+      return 0;
+    case WM_DESTROY:
+      g_quit.store(true);
+      PostQuitMessage(0);
+      return 0;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+#endif
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::signal(SIGINT, signal_handler);
+  std::signal(SIGTERM, signal_handler);
+
+#ifdef _WIN32
+  HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Local\\LIN4CRE_AudioStudio_SingleInstance");
+  if (single_instance && GetLastError() == ERROR_ALREADY_EXISTS) {
+    CloseHandle(single_instance);
+    return 0;
+  }
+#endif
+
+  bool headless = false;
+  uint16_t preferred_port = 0;
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--headless") headless = true;
+    else if (a == "--port" && i + 1 < argc) {
+      preferred_port = static_cast<uint16_t>(std::atoi(argv[++i]));
+    }
+  }
+
+  std::string exe_dir = resolve_exe_dir(argc > 0 ? argv[0] : nullptr);
+  std::string data_dir = default_data_dir();
+  std::string ui_dir = find_asset_path(exe_dir, "ui");
+  std::string catalog_path = find_asset_path(exe_dir, "data/catalog.json");
+  std::string smtc_path = find_asset_path(exe_dir, "src/win/smtc.ps1");
+
+  studio::library::MusicLibrary library(data_dir, catalog_path);
+  library.load();
+
+#ifdef _WIN32
+  const char* appdata = std::getenv("LOCALAPPDATA");
+  if (appdata && *appdata) {
+    library.migrate_legacy_data_if_needed(
+        (fs::path(appdata) / "YoutubeLyrics").string(),
+        (fs::path(appdata) / "LIN4CRE" / "DualAudioSynchronizer" / "settings.ini").string());
+  }
+#endif
+
+  auto settings = library.get_settings();
+
+  studio::audio::AudioEngine engine;
+  engine.set_master_volume(settings.master_volume, false);
+
+#ifdef _WIN32
+  studio::audio::WasapiBackend wasapi(engine);
+  auto devs = wasapi.enumerate_devices();
+  std::string primary_id = settings.primary_device_id;
+  if (primary_id.empty()) {
+    for (const auto& d : devs) {
+      if (d.is_default_render && !d.is_capture) { primary_id = d.id; break; }
+    }
+  }
+  for (const auto& d : devs) {
+    if (d.is_capture) continue;
+    studio::audio::OutputEndpointConfig cfg;
+    cfg.id = d.id;
+    cfg.name = d.name;
+    cfg.is_primary = (d.id == primary_id);
+    cfg.enabled = (d.id == primary_id);
+    cfg.is_bluetooth = d.is_bluetooth;
+    cfg.dsp.bypass = true;  // Natural sound default!
+    cfg.dsp.clarity = studio::audio::ClarityPreset::Off;
+    for (const auto& saved : settings.endpoints) {
+      if (saved.id == d.id) {
+        cfg.enabled = saved.enabled;
+        cfg.bluetooth_latency_ms = saved.bluetooth_latency_ms;
+        cfg.user_offset_ms = saved.user_offset_ms;
+        cfg.dsp.volume = saved.volume;
+        cfg.dsp.muted = saved.muted;
+        cfg.dsp.channel_mode = static_cast<studio::audio::ChannelMode>(std::clamp(saved.channel_mode, 0, 3));
+        cfg.dsp.clarity = static_cast<studio::audio::ClarityPreset>(std::clamp(saved.clarity_preset, 0, 2));
+        cfg.dsp.bypass = saved.bypass;
+        break;
+      }
+    }
+    engine.upsert_endpoint_config(cfg);
+  }
+  if (!primary_id.empty()) engine.set_primary_device(primary_id);
+  wasapi.start();
+#endif
+
+  studio::win::DesktopLyricsManager desktop(engine, library, smtc_path);
+  desktop.start();
+
+  studio::server::DesktopLyricsBridge bridge;
+  bridge.get_context = [&desktop]() { return desktop.get_context(); };
+  bridge.get_active_lyrics = [&desktop]() { return desktop.get_active_lyrics(); };
+  bridge.get_active_offset_ms = [&desktop]() { return desktop.get_active_offset_ms(); };
+  bridge.set_studio_track = [&desktop](const std::string& id, const std::string& title,
+                                       const std::string& artist, const ytl::Lyrics& lyr, int off) {
+    desktop.set_studio_track(id, title, artist, lyr, off);
+  };
+  bridge.apply_settings = [&desktop](const studio::library::StudioSettings& s) { desktop.apply_settings(s); };
+  bridge.retry_desktop_attach = [&desktop]() { desktop.retry_attach(); };
+#ifdef _WIN32
+  bridge.refresh_audio_endpoints = [&wasapi]() { wasapi.refresh_devices_async(); };
+  bridge.enumerate_devices = [&wasapi]() { return wasapi.enumerate_devices(); };
+#endif
+
+  studio::server::StudioServer server(engine, library, ui_dir, bridge);
+  if (!server.start(preferred_port)) {
+    std::cerr << "Failed to start local StudioServer on 127.0.0.1\n";
+    return 1;
+  }
+
+  std::cout << "LIN4CRE Audio Studio running at " << server.authorized_ui_url() << std::endl;
+
+#ifdef _WIN32
+  if (!headless) {
+    TrayState tray{};
+    tray.engine = &engine;
+    tray.desktop = &desktop;
+    tray.ui_url = server.authorized_ui_url();
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = tray_wnd_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"LIN4CRE_AudioStudio_TrayHost";
+    RegisterClassExW(&wc);
+
+    HWND tray_hwnd = CreateWindowExW(0, wc.lpszClassName, L"LIN4CRE Audio Studio",
+                                     0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    if (tray_hwnd) {
+      SetWindowLongPtrW(tray_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&tray));
+      tray.nid.cbSize = sizeof(tray.nid);
+      tray.nid.hWnd = tray_hwnd;
+      tray.nid.uID = 1;
+      tray.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+      tray.nid.uCallbackMessage = WM_TRAYICON;
+      tray.nid.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
+      if (!tray.nid.hIcon) tray.nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+      lstrcpynW(tray.nid.szTip, L"LIN4CRE Audio Studio", ARRAYSIZE(tray.nid.szTip));
+      Shell_NotifyIconW(NIM_ADD, &tray.nid);
+    }
+
+    launch_studio_window(server.authorized_ui_url());
+
+    MSG msg;
+    while (!g_quit.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+
+    if (tray_hwnd) {
+      Shell_NotifyIconW(NIM_DELETE, &tray.nid);
+      DestroyWindow(tray_hwnd);
+    }
+  } else {
+    while (!g_quit.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+#else
+  while (!g_quit.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+#endif
+
+  server.stop();
+  desktop.stop();
+#ifdef _WIN32
+  wasapi.stop();
+  if (single_instance) CloseHandle(single_instance);
+#endif
+  library.save();
+  return 0;
+}
