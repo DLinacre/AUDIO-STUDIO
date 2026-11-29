@@ -216,6 +216,7 @@ struct WasapiBackend::Impl {
   std::atomic<bool> reset_requested{false};
   std::atomic<bool> device_list_dirty{true};
   std::atomic<bool> mic_stream_active{false};
+  std::atomic<bool> last_enum_com_ok{false};
   std::atomic<uint64_t> epoch{1};
   std::mutex active_mic_mu;
   std::string active_mic_id;
@@ -526,7 +527,7 @@ struct WasapiBackend::Impl {
           break;
         }
         bool is_silent = true;
-        engine.pull_endpoint_audio(id, avail, dt_s, pOut, fmt, &is_silent);
+        engine.pull_endpoint_audio(id, avail, dt_s, pOut, fmt, &is_silent, now);
         render_client->ReleaseBuffer(avail, is_silent ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
       }
 
@@ -860,30 +861,49 @@ struct WasapiBackend::Impl {
           BYTE* pData = nullptr;
           UINT32 num_frames = 0;
           DWORD flags = 0;
-          if (FAILED(cap_client->GetBuffer(&pData, &num_frames, &flags, nullptr, nullptr))) break;
+          UINT64 qpc_pos_100ns = 0;
+          if (FAILED(cap_client->GetBuffer(&pData, &num_frames, &flags, nullptr, &qpc_pos_100ns))) break;
           bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-          if (!silent && pData && num_frames > 0) {
-            stereo_tmp.resize(num_frames * 2);
-            mono_tmp.resize(num_frames);
-            if (convert_to_stereo_float(pData, num_frames, fmt, stereo_tmp.data())) {
-              for (UINT32 i = 0; i < num_frames; ++i) {
-                mono_tmp[i] = 0.5f * (stereo_tmp[i * 2] + stereo_tmp[i * 2 + 1]);
+          if (num_frames > 0) {
+            uint64_t pkt_qpc_ns = 0;
+            if (qpc_pos_100ns > 0) {
+              pkt_qpc_ns = hns_qpc_to_ns(qpc_pos_100ns);
+            } else {
+              uint64_t now_qpc = qpc_now_ns();
+              uint64_t pkt_dur_ns = (static_cast<uint64_t>(num_frames) * 1000000000ULL) /
+                                    std::max<uint32_t>(1u, fmt.sample_rate);
+              pkt_qpc_ns = (now_qpc > pkt_dur_ns) ? (now_qpc - pkt_dur_ns) : now_qpc;
+            }
+            mono_tmp.assign(num_frames, 0.0f);
+            bool have_audio = true;
+            if (!silent && pData) {
+              stereo_tmp.resize(num_frames * 2);
+              if (convert_to_stereo_float(pData, num_frames, fmt, stereo_tmp.data())) {
+                for (UINT32 i = 0; i < num_frames; ++i) {
+                  mono_tmp[i] = 0.5f * (stereo_tmp[i * 2] + stereo_tmp[i * 2 + 1]);
+                }
+              } else {
+                have_audio = false;
               }
+            }
+            if (have_audio) {
               uint32_t target_sr = engine.engine_sample_rate();
               if (fmt.sample_rate > 0 && target_sr > 0 && fmt.sample_rate != target_sr) {
                 double ratio = static_cast<double>(fmt.sample_rate) / static_cast<double>(target_sr);
                 size_t out_n = std::max<size_t>(1, static_cast<size_t>(std::llround(num_frames / ratio)));
-                resamp_tmp.resize(out_n);
-                for (size_t j = 0; j < out_n; ++j) {
-                  double src_pos = std::min<double>(static_cast<double>(num_frames - 1), j * ratio);
-                  size_t idx0 = static_cast<size_t>(src_pos);
-                  size_t idx1 = std::min<size_t>(num_frames - 1, idx0 + 1);
-                  float frac = static_cast<float>(src_pos - static_cast<double>(idx0));
-                  resamp_tmp[j] = mono_tmp[idx0] * (1.0f - frac) + mono_tmp[idx1] * frac;
+                resamp_tmp.assign(out_n, 0.0f);
+                if (!silent) {
+                  for (size_t j = 0; j < out_n; ++j) {
+                    double src_pos = std::min<double>(static_cast<double>(num_frames - 1), j * ratio);
+                    size_t idx0 = static_cast<size_t>(src_pos);
+                    size_t idx1 = std::min<size_t>(num_frames - 1, idx0 + 1);
+                    float frac = static_cast<float>(src_pos - static_cast<double>(idx0));
+                    resamp_tmp[j] = mono_tmp[idx0] * (1.0f - frac) + mono_tmp[idx1] * frac;
+                  }
                 }
-                engine.push_mic_audio(resamp_tmp.data(), out_n);
+                engine.push_mic_audio(resamp_tmp.data(), out_n, pkt_qpc_ns);
               } else {
-                engine.push_mic_audio(mono_tmp.data(), num_frames);
+                engine.push_mic_audio(mono_tmp.data(), num_frames, pkt_qpc_ns);
               }
             }
           }
@@ -1044,6 +1064,7 @@ struct WasapiBackend::Impl {
       if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE | DEVICE_STATE_UNPLUGGED,
                                                    coll.put())) &&
           coll) {
+        last_enum_com_ok.store(true);
         UINT count = 0;
         coll->GetCount(&count);
         for (UINT i = 0; i < count; ++i) {
@@ -1214,6 +1235,10 @@ std::vector<DeviceDescriptor> WasapiBackend::enumerate_devices() {
 
 BluetoothSnapshot WasapiBackend::bluetooth_snapshot() const {
   return impl_->bt_discovery.snapshot();
+}
+
+bool WasapiBackend::enumeration_ok() const {
+  return impl_->last_enum_com_ok.load();
 }
 
 }  // namespace studio::audio

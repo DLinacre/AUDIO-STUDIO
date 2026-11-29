@@ -3,12 +3,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <random>
 #include <sstream>
 
 #ifdef _WIN32
@@ -24,6 +24,7 @@ static constexpr sock_t kInvalidSock = INVALID_SOCKET;
 static void close_sock(sock_t s) { closesocket(s); }
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -40,38 +41,75 @@ namespace {
 
 constexpr size_t kMaxRequestBytes = 2 * 1024 * 1024;  // 2 MB strict body limit
 
-std::string generate_random_hex_token() {
-  std::array<unsigned char, 32> bytes{};
-  bool ok = false;
+bool default_os_random_bytes(uint8_t* dst, size_t len, std::string* err_out) {
+  if (!dst || len == 0) {
+    if (err_out) *err_out = "Invalid RNG buffer arguments.";
+    return false;
+  }
 #ifdef _WIN32
-  if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()),
-                      BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
-    ok = true;
-  }
-#else
-  std::ifstream urnd("/dev/urandom", std::ios::binary);
-  if (urnd && urnd.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
-    ok = true;
-  }
-#endif
-  if (!ok) {
-    std::random_device rd;
-    for (size_t i = 0; i < bytes.size(); i += 4) {
-      uint32_t v = rd();
-      bytes[i] = static_cast<unsigned char>(v & 0xFF);
-      bytes[i + 1] = static_cast<unsigned char>((v >> 8) & 0xFF);
-      bytes[i + 2] = static_cast<unsigned char>((v >> 16) & 0xFF);
-      bytes[i + 3] = static_cast<unsigned char>((v >> 24) & 0xFF);
+  NTSTATUS st = BCryptGenRandom(nullptr, dst, static_cast<ULONG>(len),
+                                BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  if (st != 0) {
+    if (err_out) {
+      char buf[96];
+      std::snprintf(buf, sizeof(buf), "OS CSPRNG BCryptGenRandom failed (NTSTATUS 0x%08lX).",
+                    static_cast<unsigned long>(st));
+      *err_out = buf;
     }
+    return false;
+  }
+  return true;
+#else
+  int fd = ::open("/dev/urandom", O_RDONLY);
+  if (fd < 0) {
+    if (err_out) {
+      *err_out = std::string("OS CSPRNG open(/dev/urandom) failed: ") + std::strerror(errno);
+    }
+    return false;
+  }
+  size_t total = 0;
+  while (total < len) {
+    ssize_t n = ::read(fd, dst + total, len - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (err_out) {
+        *err_out = std::string("OS CSPRNG read(/dev/urandom) failed: ") + std::strerror(errno);
+      }
+      ::close(fd);
+      return false;
+    }
+    if (n == 0) {
+      if (err_out) *err_out = "OS CSPRNG read(/dev/urandom) hit unexpected EOF.";
+      ::close(fd);
+      return false;
+    }
+    total += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  return true;
+#endif
+}
+
+bool generate_random_hex_token(
+    const std::function<bool(uint8_t*, size_t, std::string*)>& rng_fn,
+    std::string& token_out,
+    std::string& err_out) {
+  token_out.clear();
+  err_out.clear();
+  std::array<unsigned char, 32> bytes{};
+  bool ok = rng_fn ? rng_fn(bytes.data(), bytes.size(), &err_out)
+                   : default_os_random_bytes(bytes.data(), bytes.size(), &err_out);
+  if (!ok) {
+    if (err_out.empty()) err_out = "OS cryptographic random number generator failed.";
+    return false;
   }
   static const char kHex[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(bytes.size() * 2);
+  token_out.reserve(bytes.size() * 2);
   for (unsigned char b : bytes) {
-    out.push_back(kHex[(b >> 4) & 0x0F]);
-    out.push_back(kHex[b & 0x0F]);
+    token_out.push_back(kHex[(b >> 4) & 0x0F]);
+    token_out.push_back(kHex[b & 0x0F]);
   }
-  return out;
+  return token_out.size() == 64;
 }
 
 void append_calibration_json(std::ostringstream& os, const studio::audio::CalibrationStatus& cal) {
@@ -332,8 +370,12 @@ StudioServer::StudioServer(studio::audio::AudioEngine& engine,
     : engine_(engine),
       library_(library),
       ui_dir_(ui_dir),
-      bridge_(std::move(bridge)),
-      session_token_(generate_random_hex_token()) {}
+      bridge_(std::move(bridge)) {
+  token_ok_ = generate_random_hex_token(bridge_.os_random_bytes, session_token_, startup_error_);
+  if (!token_ok_) {
+    session_token_.clear();
+  }
+}
 
 StudioServer::~StudioServer() {
   stop();
@@ -344,18 +386,31 @@ std::string StudioServer::base_url() const {
 }
 
 std::string StudioServer::authorized_ui_url() const {
+  if (!token_ok_ || session_token_.empty()) return "";
   return base_url() + "/?token=" + session_token_;
 }
 
 bool StudioServer::start(uint16_t preferred_port) {
   if (running_.load()) return true;
+  if (!token_ok_ || session_token_.size() != 64) {
+    if (startup_error_.empty()) {
+      startup_error_ = "Refusing to start HTTP server without a valid OS CSPRNG session token.";
+    }
+    return false;
+  }
 #ifdef _WIN32
   WSADATA wsa{};
-  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    startup_error_ = "WSAStartup failed.";
+    return false;
+  }
 #endif
 
   sock_t fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (fd == kInvalidSock) return false;
+  if (fd == kInvalidSock) {
+    startup_error_ = "Failed to create loopback TCP socket.";
+    return false;
+  }
 
   int reuse = 1;
   setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
@@ -366,10 +421,12 @@ bool StudioServer::start(uint16_t preferred_port) {
   addr.sin_port = htons(preferred_port);
 
   if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    startup_error_ = "Failed to bind local server on 127.0.0.1.";
     close_sock(fd);
     return false;
   }
   if (listen(fd, 32) != 0) {
+    startup_error_ = "Failed to listen on 127.0.0.1 socket.";
     close_sock(fd);
     return false;
   }
@@ -506,6 +563,10 @@ void StudioServer::handle_client(intptr_t sock_fd) {
 }
 
 bool StudioServer::validate_security(const HttpRequest& req, std::string& reject_reason) const {
+  if (!token_ok_ || session_token_.size() != 64) {
+    reject_reason = startup_error_.empty() ? "Session token unavailable (OS CSPRNG failure)." : startup_error_;
+    return false;
+  }
   // 1. Strict Host header validation (DNS rebinding defence)
   auto hit = req.headers.find("host");
   if (hit == req.headers.end() && port_ > 0) {

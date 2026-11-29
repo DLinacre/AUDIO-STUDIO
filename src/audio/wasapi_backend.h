@@ -43,6 +43,7 @@ class WasapiBackend {
   void refresh_devices_async();
 
   std::vector<DeviceDescriptor> enumerate_devices();
+  bool enumeration_ok() const;
   BluetoothSnapshot bluetooth_snapshot() const;
 
  private:

@@ -30,18 +30,19 @@ bash scripts/test.sh                                      # Runs all 3 ASan + UB
 bash scripts/build.sh                                     # Runs tests, compiles dist/AudioStudio.exe, packages dist/LIN4CRE-AudioStudio-win64.zip
 ```
 
-### Windows 10/11 (Native Build)
+### Windows 10/11 (Native Build & Headless Probe)
 ```powershell
 .\scripts\build.ps1
+.\scripts\verify_windows.ps1 -WithChime -Interactive
 ```
 
-See [docs/WINDOWS_VERIFICATION.md](docs/WINDOWS_VERIFICATION.md) for the exact test matrix separating automated Linux-verified tests from local Windows hardware verification steps.
+`AudioStudio.exe --verify-windows` distinguishes missing headless/runner hardware (`UNAVAILABLE`) from genuine application errors (`FAIL`) and never claims physical speaker, microphone, Bluetooth, SMTC, or desktop-overlay acceptance without manual confirmation. See [docs/WINDOWS_VERIFICATION.md](docs/WINDOWS_VERIFICATION.md) and [docs/ARCHITECTURE_AUDIO_SYNC.md](docs/ARCHITECTURE_AUDIO_SYNC.md) for the exact test matrix and synchronization design.
 
 ---
 
 ## Security & Privacy
 
-- Embedded HTTP server binds strictly to `127.0.0.1` with a 256-bit OS CSPRNG (`BCryptGenRandom` / `/dev/urandom`) per-session `X-Studio-Token`.
+- Embedded HTTP server binds strictly to `127.0.0.1` with a fail-closed 256-bit OS CSPRNG (`BCryptGenRandom` on Windows, `/dev/urandom` on POSIX) per-session `X-Studio-Token` — refusing startup if the OS CSPRNG fails.
 - Enforces `Host` validation, `Origin` / `Sec-Fetch-Site` rejection (no wildcard CORS), strict path-traversal rejection, and concurrency limits.
 - Zero telemetry, zero mandatory cloud accounts, and non-destructive migration of existing `Youtube-Lyrics` / `DualAudioSynchronizer` user settings.
 

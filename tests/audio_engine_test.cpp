@@ -678,9 +678,21 @@ void test_real_mic_calibration_workflow() {
     if (ep.id == "spk-ref") assert(std::abs(ep.latency.user_offset_ms) < 0.01);
   }
 
-  // Now feed only random noise -> must fail honestly!
+  // Now emit probe from reference speaker while feeding only random noise to mic -> must fail honestly!
   assert(engine.start_calibration("spk-ref", "spk-bt", "mic-1", &err));
   engine.confirm_calibration_mic_ready("mic-1", true);
+  {
+    AudioFormat fail_fmt;
+    fail_fmt.sample_rate = sr;
+    fail_fmt.channels = 2;
+    fail_fmt.format = SampleFormat::Float32;
+    std::vector<float> tmp_out(480 * 2, 0.0f);
+    for (int i = 0; i < 60; ++i) {
+      bool s1 = false;
+      engine.pull_endpoint_audio("spk-ref", 480, 0.01,
+                                 reinterpret_cast<uint8_t*>(tmp_out.data()), fail_fmt, &s1);
+    }
+  }
   std::vector<float> silence_noise(static_cast<size_t>(sr * 1.25), 0.0f);
   for (float& s : silence_noise) s = noise(rng);
   for (size_t off = 0; off < silence_noise.size(); off += 480) {
@@ -833,6 +845,194 @@ void test_independent_pitch_and_speed() {
   assert(std::abs(hz_fast - 440.0f) < 12.0f);
 }
 
+void test_calibration_timing_compensation_and_undo() {
+  std::printf("[TEST] Acoustic calibration QPC anchoring, residual math, Apply/Undo & negative delay...\n");
+  const uint32_t sr = 48000;
+  AudioEngine engine;
+  engine.set_mode(EngineMode::StudioTransport);
+
+  OutputEndpointConfig ref_cfg;
+  ref_cfg.id = "spk-ref";
+  ref_cfg.name = "Wired Monitor";
+  ref_cfg.enabled = true;
+  ref_cfg.is_connected = true;
+  ref_cfg.bluetooth_latency_ms = 0.0;
+  ref_cfg.user_offset_ms = 12.0;  // Pre-existing user offset!
+  ref_cfg.dsp.volume = 0.85f;
+  ref_cfg.dsp.bypass = false;
+  ref_cfg.dsp.clarity = ClarityPreset::BalancedVocal;
+
+  OutputEndpointConfig tgt_cfg;
+  tgt_cfg.id = "spk-tgt";
+  tgt_cfg.name = "Bluetooth Speaker";
+  tgt_cfg.enabled = true;
+  tgt_cfg.is_connected = true;
+  tgt_cfg.is_bluetooth = true;
+  tgt_cfg.bluetooth_latency_ms = 60.0;  // Pipeline already compensates 60ms for spk-ref!
+  tgt_cfg.user_offset_ms = 25.0;        // Pre-existing user offset!
+  tgt_cfg.dsp.volume = 0.72f;
+  tgt_cfg.dsp.muted = false;
+
+  OutputEndpointConfig other_cfg;
+  other_cfg.id = "spk-other";
+  other_cfg.name = "Kitchen Speaker";
+  other_cfg.enabled = true;
+  other_cfg.is_connected = true;
+  other_cfg.user_offset_ms = 40.0;
+  other_cfg.dsp.volume = 0.55f;
+
+  engine.upsert_endpoint_config(ref_cfg);
+  engine.upsert_endpoint_config(tgt_cfg);
+  engine.upsert_endpoint_config(other_cfg);
+
+  AudioFormat fmt;
+  fmt.sample_rate = sr;
+  fmt.channels = 2;
+  fmt.format = SampleFormat::Float32;
+  engine.update_endpoint_runtime("spk-ref", EndpointState::Active, fmt, 10.0, 0, sr, 1000000, 10.0);
+  engine.update_endpoint_runtime("spk-tgt", EndpointState::Active, fmt, 10.0, 0, sr, 1000000, 10.0);
+  engine.update_endpoint_runtime("spk-other", EndpointState::Active, fmt, 10.0, 0, sr, 1000000, 10.0);
+
+  // In StudioTransport with ref(ep=10, bt=0, user=12) and tgt(ep=10, bt=60, user=25):
+  //   max_pipeline = 70ms
+  //   sw_delay(ref) = 20 + (70 - 10) + 12 = 92ms
+  //   sw_delay(tgt) = 20 + (70 - 70) + 25 = 45ms
+  // Notice sw_delay(tgt) - sw_delay(ref) = -47ms.
+  // Suppose physical hardware arrival of tgt is +75ms later than ref (i.e. 15ms more than bt=60ms!).
+  // Residual alignment error = 75ms + (45 - 92)ms = +28ms (tgt arrives 28ms late in normal playback).
+  auto run_capture_sim = [&](double phys_ref_ms, double phys_tgt_ms, bool inject_silent_and_stale) {
+    std::string err;
+    assert(engine.start_calibration("spk-ref", "spk-tgt", "mic-1", &err));
+    engine.confirm_calibration_mic_ready("mic-1", true);
+    assert(engine.get_calibration_status().phase == CalibrationPhase::MeasuringReference);
+
+    auto feed_phase = [&](const std::string& active_id, const std::string& idle_id,
+                          double phys_lag_ms, CalibrationPhase next_or_done) {
+      const size_t chunk = 480;
+      const uint64_t chunk_ns = 10000000ULL;
+      std::vector<float> buf_active(chunk * 2, 0.0f);
+      std::vector<float> buf_idle(chunk * 2, 0.0f);
+      std::vector<float> emitted_probe;
+      uint64_t emit_qpc = 1000000000ULL;
+
+      // Feed a stale mic packet BEFORE emission starts (must be ignored!)
+      if (inject_silent_and_stale) {
+        std::vector<float> stale(chunk, 0.25f);
+        engine.push_mic_audio(stale.data(), chunk, emit_qpc - 2 * chunk_ns);
+      }
+
+      // Pull probe chunks from active speaker (and confirm idle speaker stays silent)
+      for (int i = 0; i < 60; ++i) {
+        bool s1 = false, s2 = false;
+        uint64_t q = emit_qpc + static_cast<uint64_t>(i) * chunk_ns;
+        engine.pull_endpoint_audio(active_id, chunk, 0.01,
+                                   reinterpret_cast<uint8_t*>(buf_active.data()), fmt, &s1, q);
+        engine.pull_endpoint_audio(idle_id, chunk, 0.01,
+                                   reinterpret_cast<uint8_t*>(buf_idle.data()), fmt, &s2, q);
+        assert(s2);
+        for (size_t k = 0; k < chunk; ++k) emitted_probe.push_back(buf_active[k * 2]);
+      }
+
+      // Simulate mic packets with QPC offset + SILENT packet preservation before probe arrival
+      const size_t qpc_shift_frames = inject_silent_and_stale ? (chunk * 2) : 0;  // +20ms QPC offset
+      uint64_t mic_first_qpc = emit_qpc + (qpc_shift_frames * 1000000000ULL) / sr;
+      size_t total_phys_frames = static_cast<size_t>(std::llround(phys_lag_ms * sr / 1000.0));
+      assert(total_phys_frames >= qpc_shift_frames);
+      size_t sample_lag_frames = total_phys_frames - qpc_shift_frames;
+
+      std::vector<float> mic_stream(sample_lag_frames + emitted_probe.size() + sr, 0.0f);
+      for (size_t i = 0; i < emitted_probe.size(); ++i) {
+        mic_stream[sample_lag_frames + i] = emitted_probe[i] * 0.7f;
+      }
+
+      // Also verify a stale packet right at emit_qpc - chunk_ns is skipped even after emit started!
+      if (inject_silent_and_stale) {
+        std::vector<float> pre(chunk, 0.5f);
+        engine.push_mic_audio(pre.data(), chunk, emit_qpc - chunk_ns);
+      }
+
+      for (size_t off = 0, idx = 0; off < mic_stream.size(); off += chunk, ++idx) {
+        size_t n = std::min(chunk, mic_stream.size() - off);
+        uint64_t pq = mic_first_qpc + static_cast<uint64_t>(idx) * chunk_ns;
+        engine.push_mic_audio(mic_stream.data() + off, n, pq);
+        if (engine.get_calibration_status().state != CalibrationState::Capturing) break;
+      }
+
+      for (int w = 0; w < 200; ++w) {
+        auto st = engine.get_calibration_status();
+        if (st.state == CalibrationState::Failed || st.phase == next_or_done) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    };
+
+    feed_phase("spk-ref", "spk-tgt", phys_ref_ms, CalibrationPhase::MeasuringTarget);
+    assert(engine.get_calibration_status().phase == CalibrationPhase::MeasuringTarget);
+    feed_phase("spk-tgt", "spk-ref", phys_tgt_ms, CalibrationPhase::Completed);
+    return engine.get_calibration_status();
+  };
+
+  // Case A: Positive residual delay (+28 ms)
+  auto st_pos = run_capture_sim(25.0, 100.0, true);
+  assert(st_pos.state == CalibrationState::Measured && st_pos.valid);
+  assert(st_pos.recommended_delay_endpoint_id == "spk-ref");
+  assert(std::abs(st_pos.delay_ms - 28.0) < 2.0);
+  assert(std::abs(st_pos.recommended_delay_ms - 28.0) < 2.0);
+
+  std::string err;
+  assert(engine.apply_calibration(&err));
+  auto after_apply = engine.get_endpoint_configs();
+  for (const auto& c : after_apply) {
+    if (c.id == "spk-ref") {
+      assert(std::abs(c.user_offset_ms - (12.0 + st_pos.recommended_delay_ms)) < 0.01);
+      assert(std::abs(c.dsp.volume - 0.85f) < 1e-5f);
+      assert(!c.dsp.bypass && c.dsp.clarity == ClarityPreset::BalancedVocal);
+    } else if (c.id == "spk-tgt") {
+      // Pre-existing user_offset_ms on tgt and BT latency MUST remain untouched!
+      assert(std::abs(c.user_offset_ms - 25.0) < 0.01);
+      assert(std::abs(c.bluetooth_latency_ms - 60.0) < 0.01);
+      assert(std::abs(c.dsp.volume - 0.72f) < 1e-5f);
+    } else if (c.id == "spk-other") {
+      assert(std::abs(c.user_offset_ms - 40.0) < 0.01);
+      assert(std::abs(c.dsp.volume - 0.55f) < 1e-5f);
+    }
+  }
+
+  // Modify unrelated DSP on spk-ref AFTER apply, then Undo -> DSP change must survive, timing reverts!
+  {
+    auto cfgs = engine.get_endpoint_configs();
+    for (auto& c : cfgs) {
+      if (c.id == "spk-ref") { c.dsp.volume = 0.91f; engine.upsert_endpoint_config(c); }
+    }
+  }
+  assert(engine.undo_calibration(&err));
+  for (const auto& c : engine.get_endpoint_configs()) {
+    if (c.id == "spk-ref") {
+      assert(std::abs(c.user_offset_ms - 12.0) < 0.01);
+      assert(std::abs(c.dsp.volume - 0.91f) < 1e-5f);
+    } else if (c.id == "spk-tgt") {
+      assert(std::abs(c.user_offset_ms - 25.0) < 0.01);
+      assert(c.measured_delay_valid);
+    }
+  }
+
+  // Case B: Negative residual delay (-22 ms: target arrives 22ms EARLIER in normal playback!)
+  // phys_ref = 70ms (+92 sw = 162ms), phys_tgt = 95ms (+45 sw = 140ms) -> rel = -22ms!
+  auto st_neg = run_capture_sim(70.0, 95.0, false);
+  assert(st_neg.state == CalibrationState::Measured && st_neg.valid);
+  assert(st_neg.delay_ms < 0.0 && std::abs(st_neg.delay_ms - (-22.0)) < 2.0);
+  assert(st_neg.recommended_delay_endpoint_id == "spk-tgt");
+  assert(std::abs(st_neg.recommended_delay_ms - 22.0) < 2.0);
+  assert(engine.apply_calibration(&err));
+  for (const auto& c : engine.get_endpoint_configs()) {
+    if (c.id == "spk-tgt") {
+      assert(std::abs(c.user_offset_ms - (25.0 + st_neg.recommended_delay_ms)) < 0.01);
+    } else if (c.id == "spk-ref") {
+      assert(std::abs(c.user_offset_ms - 12.0) < 0.01);
+    }
+  }
+  assert(engine.undo_calibration(&err));
+}
+
 }  // namespace
 
 int main() {
@@ -848,6 +1048,7 @@ int main() {
   test_real_mic_calibration_workflow();
   test_bluetooth_discovery_manager();
   test_independent_pitch_and_speed();
+  test_calibration_timing_compensation_and_undo();
   std::printf("ALL AUDIO ENGINE TESTS PASSED!\n");
   return 0;
 }

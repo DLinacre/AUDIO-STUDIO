@@ -290,15 +290,16 @@ class AudioEngine {
                            double dt_s,
                            uint8_t* out_raw,
                            const AudioFormat& out_fmt,
-                           bool* out_is_silent);
+                           bool* out_is_silent,
+                           uint64_t qpc_ns = 0);
 
   // Generates `frames` from the authoritative Studio Transport clock (at `engine_sr_`),
   // mixes mic/test-tone if active, feeds FFT & non-blocking recording ring, and distributes
   // to all enabled endpoint resamplers.
   void step_studio_transport(size_t frames, uint64_t qpc_ns);
 
-  // Live microphone input hook (mono float at engine sample_rate)
-  void push_mic_audio(const float* mono_samples, size_t frames);
+  // Live microphone input hook (mono float at engine sample_rate, optional QPC timestamp of sample 0)
+  void push_mic_audio(const float* mono_samples, size_t frames, uint64_t qpc_ns = 0);
 
   // Diagnostics snapshot (thread-safe copy)
   EngineDiagnostics get_diagnostics() const;
@@ -414,6 +415,14 @@ class AudioEngine {
   void restore_calibration_routing_locked();
   static constexpr size_t kMaxCalSamples = 48000 * 4;
 
+  struct CalUndoEntry {
+    std::string id;
+    double user_offset_ms = 0.0;
+    bool measured_delay_valid = false;
+    double measured_relative_delay_ms = 0.0;
+    std::string measured_reference_id;
+  };
+
   mutable std::mutex cal_mu_;
   std::condition_variable cal_cv_;
   CalibrationStatus cal_status_;
@@ -422,6 +431,14 @@ class AudioEngine {
   std::vector<float> cal_record_buf_;
   std::vector<float> cal_process_buf_;
   size_t cal_probe_emit_cursor_ = 0;
+  bool cal_probe_emit_started_ = false;
+  uint64_t cal_emit_qpc_ns_ = 0;
+  bool cal_mic_qpc_set_ = false;
+  uint64_t cal_mic_first_qpc_ns_ = 0;
+  uint64_t cal_proc_emit_qpc_ns_ = 0;
+  uint64_t cal_proc_mic_qpc_ns_ = 0;
+  double cal_ref_sw_delay_ms_ = 0.0;
+  double cal_tgt_sw_delay_ms_ = 0.0;
   uint32_t cal_sr_ = 48000;
   size_t cal_target_samples_ = 0;
   int64_t cal_started_ms_ = 0;
@@ -430,7 +447,7 @@ class AudioEngine {
   EngineMode cal_prev_mode_ = EngineMode::LoopbackMirror;
   bool cal_prev_paused_ = false;
   std::vector<OutputEndpointConfig> cal_prev_configs_;
-  std::vector<OutputEndpointConfig> cal_undo_configs_;
+  std::vector<CalUndoEntry> cal_undo_entries_;
   std::thread cal_worker_thread_;
 
   // FFT & spectrum analyzer

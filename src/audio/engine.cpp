@@ -525,14 +525,59 @@ bool AudioEngine::start_calibration(const std::string& reference_endpoint_id,
   std::vector<float> probe = AcousticCalibrator::generate_probe(sr, 0.35);
   auto cur_configs = get_endpoint_configs();
 
+  // Compute the normal-playback software scheduling delay (matching distribute_stereo_to_slots)
+  // so calibration measures the RESIDUAL alignment relevant to normal playback rather than raw
+  // delay that the pipeline already compensates for.
+  EngineMode cur_mode = mode();
+  std::string primary_id = selected_primary_device();
+  double max_pipeline_ms = 0.0;
+  double ref_pipe_ms = 0.0, tgt_pipe_ms = 0.0;
+  double ref_user_off = 0.0, tgt_user_off = 0.0;
+  {
+    std::lock_guard<std::mutex> slock(slots_mu_);
+    for (const auto& s : slots_) {
+      std::lock_guard<std::mutex> sl(s->mu);
+      double p = s->endpoint_latency_ms + s->cfg.bluetooth_latency_ms;
+      if (s->cfg.enabled || s->cfg.id == reference_endpoint_id || s->cfg.id == target_endpoint_id) {
+        if (p > max_pipeline_ms) max_pipeline_ms = p;
+      }
+      if (s->cfg.id == reference_endpoint_id) {
+        ref_pipe_ms = p;
+        ref_user_off = s->cfg.user_offset_ms;
+      }
+      if (s->cfg.id == target_endpoint_id) {
+        tgt_pipe_ms = p;
+        tgt_user_off = s->cfg.user_offset_ms;
+      }
+    }
+  }
+  auto compute_sw_delay = [&](const std::string& ep_id, double pipe_ms, double user_off) {
+    if (cur_mode == EngineMode::StudioTransport) {
+      double extra = std::max(0.0, max_pipeline_ms - pipe_ms) + user_off;
+      return 20.0 + std::clamp(extra, 0.0, 1000.0);
+    }
+    if (ep_id == primary_id) return 0.0;
+    return 20.0 + std::clamp(user_off, 0.0, 1000.0);
+  };
+  double ref_sw_ms = compute_sw_delay(reference_endpoint_id, ref_pipe_ms, ref_user_off);
+  double tgt_sw_ms = compute_sw_delay(target_endpoint_id, tgt_pipe_ms, tgt_user_off);
+
   {
     std::lock_guard<std::mutex> clock(cal_mu_);
     cal_prev_configs_ = cur_configs;
-    cal_prev_mode_ = mode();
+    cal_prev_mode_ = cur_mode;
     cal_prev_paused_ = is_paused();
     cal_sr_ = sr;
     cal_probe_ = std::move(probe);
     cal_probe_emit_cursor_ = 0;
+    cal_probe_emit_started_ = false;
+    cal_emit_qpc_ns_ = 0;
+    cal_mic_qpc_set_ = false;
+    cal_mic_first_qpc_ns_ = 0;
+    cal_proc_emit_qpc_ns_ = 0;
+    cal_proc_mic_qpc_ns_ = 0;
+    cal_ref_sw_delay_ms_ = ref_sw_ms;
+    cal_tgt_sw_delay_ms_ = tgt_sw_ms;
     cal_record_buf_.clear();
     cal_process_buf_.clear();
     cal_target_samples_ = std::min<size_t>(kMaxCalSamples, static_cast<size_t>(sr * 1.25));
@@ -549,7 +594,7 @@ bool AudioEngine::start_calibration(const std::string& reference_endpoint_id,
     cal_status_.mic_device_id = mic_device_id;
     cal_status_.mic_ready = false;
     cal_status_.valid = false;
-    cal_status_.can_undo = !cal_undo_configs_.empty();
+    cal_status_.can_undo = !cal_undo_entries_.empty();
     cal_status_.message = "Opening microphone capture stream before emitting probe...";
     calibrating_atomic_.store(true);
     cal_cv_.notify_all();
@@ -580,6 +625,10 @@ void AudioEngine::confirm_calibration_mic_ready(const std::string& actual_mic_id
   cal_status_.phase = CalibrationPhase::MeasuringReference;
   cal_record_buf_.clear();
   cal_probe_emit_cursor_ = 0;
+  cal_probe_emit_started_ = false;
+  cal_emit_qpc_ns_ = 0;
+  cal_mic_qpc_set_ = false;
+  cal_mic_first_qpc_ns_ = 0;
   cal_isolated_endpoint_id_ = cal_status_.reference_endpoint_id;
   int64_t now_ms = now_i64_steady_ms();
   cal_started_ms_ = now_ms;
@@ -600,7 +649,6 @@ bool AudioEngine::apply_calibration(std::string* err_out) {
     st = cal_status_;
   }
 
-  auto snapshot = get_endpoint_configs();
   auto rec_slot = find_slot(st.recommended_delay_endpoint_id);
   auto ref_slot = find_slot(st.reference_endpoint_id);
   auto tgt_slot = find_slot(st.target_endpoint_id);
@@ -609,72 +657,89 @@ bool AudioEngine::apply_calibration(std::string* err_out) {
     return false;
   }
 
+  double delta_ms = std::max(0.0, st.recommended_delay_ms);
+  CalUndoEntry ref_snap, tgt_snap;
+  double rec_current_offset = 0.0;
   {
-    std::lock_guard<std::mutex> clock(cal_mu_);
-    cal_undo_configs_ = std::move(snapshot);
+    std::lock_guard<std::mutex> rl(ref_slot->mu);
+    ref_snap.id = ref_slot->cfg.id;
+    ref_snap.user_offset_ms = ref_slot->cfg.user_offset_ms;
+    ref_snap.measured_delay_valid = ref_slot->cfg.measured_delay_valid;
+    ref_snap.measured_relative_delay_ms = ref_slot->cfg.measured_relative_delay_ms;
+    ref_snap.measured_reference_id = ref_slot->cfg.measured_reference_id;
+    if (ref_slot == rec_slot) rec_current_offset = ref_slot->cfg.user_offset_ms;
+  }
+  {
+    std::lock_guard<std::mutex> tl(tgt_slot->mu);
+    tgt_snap.id = tgt_slot->cfg.id;
+    tgt_snap.user_offset_ms = tgt_slot->cfg.user_offset_ms;
+    tgt_snap.measured_delay_valid = tgt_slot->cfg.measured_delay_valid;
+    tgt_snap.measured_relative_delay_ms = tgt_slot->cfg.measured_relative_delay_ms;
+    tgt_snap.measured_reference_id = tgt_slot->cfg.measured_reference_id;
+    if (tgt_slot == rec_slot) rec_current_offset = tgt_slot->cfg.user_offset_ms;
   }
 
-  double apply_ms = std::clamp(st.recommended_delay_ms, 0.0, 1000.0);
+  double new_offset = rec_current_offset + delta_ms;
+  if (new_offset > 1000.0) {
+    if (err_out) {
+      *err_out = "Cannot apply offset: combined alignment delay exceeds 1000 ms maximum buffer limit.";
+    }
+    return false;
+  }
+
+  {
+    std::lock_guard<std::mutex> clock(cal_mu_);
+    cal_undo_entries_.clear();
+    cal_undo_entries_.push_back(std::move(ref_snap));
+    cal_undo_entries_.push_back(std::move(tgt_snap));
+  }
+
+  // Apply ONLY the residual delta to the earlier speaker while preserving pre-existing offsets,
+  // Bluetooth latency values, DSP settings, volume, and all unrelated endpoints.
   if (ref_slot == rec_slot) {
-    {
-      std::lock_guard<std::mutex> rl(ref_slot->mu);
-      ref_slot->cfg.user_offset_ms = apply_ms;
-      ref_slot->primed = false;
-    }
-    {
-      std::lock_guard<std::mutex> tl(tgt_slot->mu);
-      tgt_slot->cfg.user_offset_ms = 0.0;
-      tgt_slot->cfg.measured_delay_valid = true;
-      tgt_slot->cfg.measured_relative_delay_ms = st.delay_ms;
-      tgt_slot->cfg.measured_reference_id = st.reference_endpoint_id;
-      tgt_slot->primed = false;
-    }
+    std::lock_guard<std::mutex> rl(ref_slot->mu);
+    ref_slot->cfg.user_offset_ms = new_offset;
+    ref_slot->primed = false;
   } else {
-    {
-      std::lock_guard<std::mutex> rl(ref_slot->mu);
-      ref_slot->cfg.user_offset_ms = 0.0;
-      ref_slot->primed = false;
-    }
-    {
-      std::lock_guard<std::mutex> tl(tgt_slot->mu);
-      tgt_slot->cfg.user_offset_ms = apply_ms;
-      tgt_slot->cfg.measured_delay_valid = true;
-      tgt_slot->cfg.measured_relative_delay_ms = st.delay_ms;
-      tgt_slot->cfg.measured_reference_id = st.reference_endpoint_id;
-      tgt_slot->primed = false;
-    }
+    std::lock_guard<std::mutex> tl(tgt_slot->mu);
+    tgt_slot->cfg.user_offset_ms = new_offset;
+    tgt_slot->primed = false;
+  }
+  {
+    std::lock_guard<std::mutex> tl(tgt_slot->mu);
+    tgt_slot->cfg.measured_delay_valid = true;
+    tgt_slot->cfg.measured_relative_delay_ms = st.delay_ms;
+    tgt_slot->cfg.measured_reference_id = st.reference_endpoint_id;
   }
 
   {
     std::lock_guard<std::mutex> clock(cal_mu_);
     cal_status_.applied = true;
     cal_status_.can_undo = true;
-    cal_status_.message = "Applied measured relative alignment offset (undo available).";
+    cal_status_.message = "Applied measured residual alignment offset (undo available).";
   }
   return true;
 }
 
 bool AudioEngine::undo_calibration(std::string* err_out) {
-  std::vector<OutputEndpointConfig> restore;
+  std::vector<CalUndoEntry> restore;
   {
     std::lock_guard<std::mutex> clock(cal_mu_);
-    if (cal_undo_configs_.empty()) {
+    if (cal_undo_entries_.empty()) {
       if (err_out) *err_out = "Nothing to undo — no calibration offset has been applied.";
       return false;
     }
-    restore = cal_undo_configs_;
-    cal_undo_configs_.clear();
+    restore = cal_undo_entries_;
+    cal_undo_entries_.clear();
   }
-  for (const auto& cfg : restore) {
-    auto slot = find_slot(cfg.id);
+  for (const auto& entry : restore) {
+    auto slot = find_slot(entry.id);
     if (!slot) continue;
     std::lock_guard<std::mutex> sl(slot->mu);
-    slot->cfg.user_offset_ms = cfg.user_offset_ms;
-    slot->cfg.bluetooth_latency_ms = cfg.bluetooth_latency_ms;
-    slot->cfg.bt_latency_source = cfg.bt_latency_source;
-    slot->cfg.measured_delay_valid = cfg.measured_delay_valid;
-    slot->cfg.measured_relative_delay_ms = cfg.measured_relative_delay_ms;
-    slot->cfg.measured_reference_id = cfg.measured_reference_id;
+    slot->cfg.user_offset_ms = entry.user_offset_ms;
+    slot->cfg.measured_delay_valid = entry.measured_delay_valid;
+    slot->cfg.measured_relative_delay_ms = entry.measured_relative_delay_ms;
+    slot->cfg.measured_reference_id = entry.measured_reference_id;
     slot->primed = false;
   }
   {
@@ -737,6 +802,9 @@ void AudioEngine::cal_worker_loop() {
     std::vector<float> probe_copy;
     std::vector<float> rec_copy;
     uint32_t sr = 48000;
+    uint64_t emit_qpc = 0;
+    uint64_t mic_qpc = 0;
+    double sw_delay_ms = 0.0;
     std::string ref_id, tgt_id;
 
     {
@@ -798,9 +866,11 @@ void AudioEngine::cal_worker_loop() {
           cal_status_.state = CalibrationState::Failed;
           cal_status_.phase = CalibrationPhase::Failed;
           cal_status_.valid = false;
-          cal_status_.message = cal_record_buf_.empty()
-              ? "No microphone audio received. Check selected microphone and Windows permissions."
-              : "Microphone capture stalled before completing calibration window.";
+          cal_status_.message = !cal_probe_emit_started_
+              ? "Isolated speaker output did not start emitting calibration probe."
+              : (cal_record_buf_.empty()
+                     ? "No microphone audio received. Check selected microphone and Windows permissions."
+                     : "Microphone capture stalled before completing calibration window.");
           restore_calibration_routing_locked();
           calibrating_atomic_.store(false);
         }
@@ -813,6 +883,11 @@ void AudioEngine::cal_worker_loop() {
         probe_copy = cal_probe_;
         rec_copy.swap(cal_process_buf_);
         sr = cal_sr_;
+        emit_qpc = cal_proc_emit_qpc_ns_;
+        mic_qpc = cal_proc_mic_qpc_ns_;
+        sw_delay_ms = (cur_phase == CalibrationPhase::MeasuringReference)
+                          ? cal_ref_sw_delay_ms_
+                          : cal_tgt_sw_delay_ms_;
         ref_id = cal_status_.reference_endpoint_id;
         tgt_id = cal_status_.target_endpoint_id;
       }
@@ -821,30 +896,45 @@ void AudioEngine::cal_worker_loop() {
     if (!do_process) continue;
 
     // Run O(N log N) FFT cross-correlation completely off real-time audio threads!
-    CalibrationResult res = AcousticCalibrator::measure_delay(probe_copy, rec_copy, sr, 800.0, 0.35);
+    CalibrationResult res = AcousticCalibrator::measure_delay(probe_copy, rec_copy, sr, 900.0, 0.35);
 
-    if (!res.valid) {
+    double qpc_delta_ms = 0.0;
+    if (emit_qpc > 0 && mic_qpc > 0) {
+      qpc_delta_ms = static_cast<double>(static_cast<int64_t>(mic_qpc) -
+                                         static_cast<int64_t>(emit_qpc)) / 1e6;
+    }
+    double phys_arrival_ms = res.delay_ms + qpc_delta_ms;
+    bool phys_ok = res.valid && (phys_arrival_ms >= -5.0 && phys_arrival_ms <= 1000.0);
+
+    if (!phys_ok) {
       std::lock_guard<std::mutex> clock(cal_mu_);
       if (cal_status_.state == CalibrationState::Processing) {
         cal_status_.state = CalibrationState::Failed;
         cal_status_.phase = CalibrationPhase::Failed;
         cal_status_.valid = false;
         cal_status_.peak_correlation = res.peak_correlation;
+        std::string reason = res.valid
+            ? ("Measured physical acoustic arrival (" + std::to_string(phys_arrival_ms) +
+               " ms) is outside valid range [0..1000 ms].")
+            : res.message;
         cal_status_.message = std::string(cur_phase == CalibrationPhase::MeasuringReference
                                               ? "Reference speaker probe not detected: "
                                               : "Target speaker probe not detected: ") +
-                              res.message;
+                              reason;
         restore_calibration_routing_locked();
         calibrating_atomic_.store(false);
       }
       continue;
     }
 
+    double clamped_phys_ms = std::max(0.0, phys_arrival_ms);
+    double effective_arrival_ms = clamped_phys_ms + sw_delay_ms;
+
     if (cur_phase == CalibrationPhase::MeasuringReference) {
       {
         std::lock_guard<std::mutex> clock(cal_mu_);
         if (cal_status_.state != CalibrationState::Processing) continue;
-        cal_status_.reference_arrival_ms = res.delay_ms;
+        cal_status_.reference_arrival_ms = effective_arrival_ms;
         cal_status_.reference_correlation = res.peak_correlation;
         cal_status_.message = "Step 1/2 complete. Preparing target speaker measurement...";
         cal_isolated_endpoint_id_.clear();
@@ -859,6 +949,10 @@ void AudioEngine::cal_worker_loop() {
       }
       cal_record_buf_.clear();
       cal_probe_emit_cursor_ = 0;
+      cal_probe_emit_started_ = false;
+      cal_emit_qpc_ns_ = 0;
+      cal_mic_qpc_set_ = false;
+      cal_mic_first_qpc_ns_ = 0;
       cal_status_.state = CalibrationState::Capturing;
       cal_status_.phase = CalibrationPhase::MeasuringTarget;
       cal_isolated_endpoint_id_ = tgt_id;
@@ -869,11 +963,20 @@ void AudioEngine::cal_worker_loop() {
     } else if (cur_phase == CalibrationPhase::MeasuringTarget) {
       std::lock_guard<std::mutex> clock(cal_mu_);
       if (cal_status_.state != CalibrationState::Processing) continue;
-      cal_status_.target_arrival_ms = res.delay_ms;
+      cal_status_.target_arrival_ms = effective_arrival_ms;
       cal_status_.target_correlation = res.peak_correlation;
       cal_status_.peak_correlation = std::min(cal_status_.reference_correlation,
                                               cal_status_.target_correlation);
       double rel_ms = cal_status_.target_arrival_ms - cal_status_.reference_arrival_ms;
+      if (std::abs(rel_ms) > 1000.0) {
+        cal_status_.state = CalibrationState::Failed;
+        cal_status_.phase = CalibrationPhase::Failed;
+        cal_status_.valid = false;
+        cal_status_.message = "Measured residual delay exceeds maximum 1000 ms alignment buffer.";
+        restore_calibration_routing_locked();
+        calibrating_atomic_.store(false);
+        continue;
+      }
       cal_status_.delay_ms = rel_ms;
       if (rel_ms >= 0.0) {
         cal_status_.recommended_delay_endpoint_id = cal_status_.reference_endpoint_id;
@@ -884,9 +987,10 @@ void AudioEngine::cal_worker_loop() {
       }
       cal_status_.valid = true;
       cal_status_.applied = false;
+      cal_status_.can_undo = !cal_undo_entries_.empty();
       cal_status_.state = CalibrationState::Measured;
       cal_status_.phase = CalibrationPhase::Completed;
-      cal_status_.message = "Relative acoustic delay measured. Click Apply Offset to update routing.";
+      cal_status_.message = "Residual alignment delay measured. Click Apply Offset to update routing.";
       restore_calibration_routing_locked();
       calibrating_atomic_.store(false);
 
@@ -1305,7 +1409,7 @@ void AudioEngine::step_studio_transport(size_t frames, uint64_t /*qpc_ns*/) {
   }
 }
 
-void AudioEngine::push_mic_audio(const float* mono_samples, size_t frames) {
+void AudioEngine::push_mic_audio(const float* mono_samples, size_t frames, uint64_t qpc_ns) {
   if (!mono_samples || frames == 0) return;
 
   // 1. Feed acoustic calibration buffer if calibrating (zero heap alloc, zero FFT on capture thread!)
@@ -1313,21 +1417,36 @@ void AudioEngine::push_mic_audio(const float* mono_samples, size_t frames) {
     std::lock_guard<std::mutex> clock(cal_mu_);
     if (cal_status_.state == CalibrationState::Capturing) {
       cal_last_rx_ms_ = now_i64_steady_ms();
-      size_t remain = (cal_target_samples_ > cal_record_buf_.size())
-                          ? (cal_target_samples_ - cal_record_buf_.size())
-                          : 0;
-      size_t copy_n = std::min(frames, remain);
-      if (copy_n > 0) {
-        cal_record_buf_.insert(cal_record_buf_.end(), mono_samples, mono_samples + copy_n);
+      bool accept_pkt = cal_probe_emit_started_;
+      if (accept_pkt && cal_emit_qpc_ns_ > 0 && qpc_ns > 0) {
+        uint64_t pkt_dur_ns = (static_cast<uint64_t>(frames) * 1000000000ULL) /
+                              std::max<uint32_t>(1u, cal_sr_);
+        // Reject stale mic packets that finished completely before sample 0 was emitted.
+        if (qpc_ns + pkt_dur_ns <= cal_emit_qpc_ns_) accept_pkt = false;
       }
-      if (cal_record_buf_.size() >= cal_target_samples_) {
-        cal_process_buf_.swap(cal_record_buf_);
-        cal_record_buf_.clear();
-        cal_status_.state = CalibrationState::Processing;
-        cal_status_.message = (cal_status_.phase == CalibrationPhase::MeasuringReference)
-                                  ? "Analyzing reference speaker probe..."
-                                  : "Analyzing target speaker probe...";
-        cal_cv_.notify_one();
+      if (accept_pkt) {
+        if (!cal_mic_qpc_set_) {
+          cal_mic_qpc_set_ = true;
+          cal_mic_first_qpc_ns_ = qpc_ns;
+        }
+        size_t remain = (cal_target_samples_ > cal_record_buf_.size())
+                            ? (cal_target_samples_ - cal_record_buf_.size())
+                            : 0;
+        size_t copy_n = std::min(frames, remain);
+        if (copy_n > 0) {
+          cal_record_buf_.insert(cal_record_buf_.end(), mono_samples, mono_samples + copy_n);
+        }
+        if (cal_record_buf_.size() >= cal_target_samples_) {
+          cal_process_buf_.swap(cal_record_buf_);
+          cal_record_buf_.clear();
+          cal_proc_emit_qpc_ns_ = cal_emit_qpc_ns_;
+          cal_proc_mic_qpc_ns_ = cal_mic_first_qpc_ns_;
+          cal_status_.state = CalibrationState::Processing;
+          cal_status_.message = (cal_status_.phase == CalibrationPhase::MeasuringReference)
+                                    ? "Analyzing reference speaker probe..."
+                                    : "Analyzing target speaker probe...";
+          cal_cv_.notify_one();
+        }
       }
     }
   }
@@ -1415,7 +1534,8 @@ bool AudioEngine::pull_endpoint_audio(const std::string& id,
                                       double dt_s,
                                       uint8_t* out_raw,
                                       const AudioFormat& out_fmt,
-                                      bool* out_is_silent) {
+                                      bool* out_is_silent,
+                                      uint64_t qpc_ns) {
   if (frames == 0 || !out_raw) return false;
 
   auto slot = find_slot(id);
@@ -1437,6 +1557,11 @@ bool AudioEngine::pull_endpoint_audio(const std::string& id,
           id == cal_isolated_endpoint_id_ &&
           !cal_probe_.empty() &&
           cal_probe_emit_cursor_ < cal_probe_.size()) {
+        if (!cal_probe_emit_started_) {
+          cal_probe_emit_started_ = true;
+          cal_emit_qpc_ns_ = qpc_ns;
+          cal_started_ms_ = now_i64_steady_ms();
+        }
         std::lock_guard<std::mutex> sl(slot->mu);
         float* tmp_stereo = slot->render_scratch.data();
         uint32_t out_sr = out_fmt.sample_rate > 0 ? out_fmt.sample_rate : cal_sr_;

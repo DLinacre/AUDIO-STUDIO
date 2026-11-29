@@ -537,6 +537,21 @@ void test_copilot_local_backends_and_security(const std::string& tmp_dir) {
   std::string app_src((std::istreambuf_iterator<char>(app_js)), std::istreambuf_iterator<char>());
   CHECK(!app_src.empty());
   CHECK(app_src.find("innerHTML") == std::string::npos);
+
+  // 6. Fail-closed OS CSPRNG refusal test
+  studio::server::DesktopLyricsBridge fail_rng_bridge;
+  fail_rng_bridge.os_random_bytes = [](uint8_t*, size_t, std::string* err) {
+    if (err) *err = "Simulated OS CSPRNG hardware fault";
+    return false;
+  };
+  studio::server::StudioServer fail_srv(engine, lib, fs::current_path().string() + "/ui", fail_rng_bridge);
+  CHECK(fail_srv.token().empty());
+  CHECK(fail_srv.authorized_ui_url().empty());
+  CHECK(!fail_srv.last_error().empty());
+  CHECK(fail_srv.last_error().find("CSPRNG") != std::string::npos);
+  CHECK(!fail_srv.start(0));
+  studio::server::HttpRequest fail_api{"GET", "/api/state", "", {{"host", "127.0.0.1:45000"}}, ""};
+  CHECK(fail_srv.handle_http_request(fail_api).status == 403);
 }
 
 }  // namespace

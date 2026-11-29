@@ -29,6 +29,8 @@ struct DesktopLyricsBridge {
   std::function<void()> refresh_audio_endpoints;
   std::function<std::vector<studio::audio::DeviceDescriptor>()> enumerate_devices;
   std::function<studio::audio::BluetoothSnapshot()> get_bluetooth_snapshot;
+  // Optional CSPRNG hook for deterministic failure testing; defaults to OS CSPRNG.
+  std::function<bool(uint8_t*, size_t, std::string*)> os_random_bytes;
 };
 
 struct HttpRequest {
@@ -60,6 +62,7 @@ class StudioServer {
 
   uint16_t port() const { return port_; }
   std::string token() const { return session_token_; }
+  std::string last_error() const { return startup_error_; }
   std::string base_url() const;
   std::string authorized_ui_url() const;
 
@@ -78,6 +81,8 @@ class StudioServer {
   std::string ui_dir_;
   DesktopLyricsBridge bridge_;
   std::string session_token_;
+  bool token_ok_ = false;
+  std::string startup_error_;
   uint16_t port_ = 0;
 
   std::atomic<bool> running_{false};
