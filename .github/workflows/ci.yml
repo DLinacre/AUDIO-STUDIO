@@ -76,7 +76,17 @@ jobs:
         env:
           CXX: g++
         run: |
-          .\scripts\build.ps1
+          if (Test-Path "C:\msys64\ucrt64\bin") {
+            $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          }
+          try {
+            $out = & .\scripts\build.ps1 2>&1
+            $out | ForEach-Object { Write-Host $_ }
+          } catch {
+            $msg = ($_ | Out-String).Trim()
+            Write-Host "::error::$msg"
+            throw
+          }
 
       - name: Run Native Windows Headless Runtime Probe (--verify-windows)
         shell: pwsh
