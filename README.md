@@ -6,14 +6,14 @@ Play music across multiple Windows speakers in sync, show transparent lyrics on 
 
 ---
 
-## Downloads (Windows 10 / 11 64-bit)
+## Downloads & Setup (Windows 10 / 11 64-bit)
 
-- **[Download Windows x64 Portable ZIP (`LIN4CRE-AudioStudio-win64.zip`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/LIN4CRE-AudioStudio-win64.zip)** — Standalone portable package containing `AudioStudio.exe`, `Launch Audio Studio.bat`, UI assets, and Windows helper scripts.
+- **[Download Windows Installer (`LIN4CRE-AudioStudio-Setup.exe`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/LIN4CRE-AudioStudio-Setup.exe)** *(Recommended)* — Guided Windows installer with zero extra DLLs or runtimes required. Installs `AudioStudio.exe` and all UI/script assets cleanly and adds Start Menu & Desktop shortcuts.
+- **[Setup & Download Website (Vercel)](https://lin4cre-audio-studio.vercel.app)** — Web download portal & 3-step Windows setup guide.
+- **[Download Windows x64 Portable ZIP (`LIN4CRE-AudioStudio-win64.zip`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/LIN4CRE-AudioStudio-win64.zip)** — Portable archive (extract the full folder before launching `AudioStudio.exe`).
 - **[Download SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/SHA256SUMS.txt)**
 - **[View All Releases](https://github.com/DLinacre/AUDIO-STUDIO/releases)**
 - **[View Build and Test Results](https://github.com/DLinacre/AUDIO-STUDIO/actions)**
-
-> No separate Windows installer (`.msi` / setup wizard) is published yet; download the portable ZIP, extract it anywhere, and launch it directly.
 
 ---
 
@@ -76,12 +76,19 @@ LIN4CRE Audio Studio combines three tools into a single native Windows applicati
 
 ## Installation
 
+### Option 1: Windows Installer (Recommended)
+1. Download **[LIN4CRE-AudioStudio-Setup.exe](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/LIN4CRE-AudioStudio-Setup.exe)** (or open the **[Vercel setup page](https://lin4cre-audio-studio.vercel.app)**).
+2. Double-click `LIN4CRE-AudioStudio-Setup.exe`. If Windows Defender SmartScreen warns about an unsigned pre-release executable, click **More info** -> **Run anyway**.
+3. Follow the Setup wizard to install everything automatically and create Desktop & Start Menu shortcuts.
+
+### Option 2: Portable ZIP
 1. Download **[LIN4CRE-AudioStudio-win64.zip](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/LIN4CRE-AudioStudio-win64.zip)**.
-2. *(Optional)* Verify the ZIP checksum against **[SHA256SUMS.txt](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/SHA256SUMS.txt)** in PowerShell:
+2. *(Optional)* Verify checksums against **[SHA256SUMS.txt](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/SHA256SUMS.txt)** in PowerShell:
    ```powershell
+   Get-FileHash .\LIN4CRE-AudioStudio-Setup.exe -Algorithm SHA256
    Get-FileHash .\LIN4CRE-AudioStudio-win64.zip -Algorithm SHA256
    ```
-3. Right-click the ZIP file, choose **Extract All...**, and extract it to a normal folder such as `C:\Program Files\LIN4CRE Audio Studio\` or `C:\Tools\LIN4CRE-AudioStudio\`.
+3. Right-click the ZIP file, choose **Extract All...**, and extract the full folder before opening `AudioStudio.exe` (do not run it directly inside Windows Explorer's unextracted ZIP preview).
 
 ---
 

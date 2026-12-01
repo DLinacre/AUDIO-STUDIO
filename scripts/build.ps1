@@ -40,12 +40,20 @@ $ErrorActionPreference = "Continue"
   src\core\core.cc src\karaoke\vocal_processor.cpp src\library\library.cpp `
   src\copilot\copilot.cpp src\server\studio_server.cpp src\win\desktop_lyrics.cpp `
   src\main.cpp @ResArgs `
-  -DNOMINMAX -mwindows `
+  -DNOMINMAX -mwindows -static -static-libgcc -static-libstdc++ `
   -lole32 -luuid -lavrt -lwinmm -lwinhttp -lgdiplus -lgdi32 -luser32 -lws2_32 -ldwmapi -lshell32 -lsapi -lbthprops -lbcrypt `
   -o dist\AudioStudio.exe
 $cxxExit = $LASTEXITCODE
 $ErrorActionPreference = "Stop"
 if ($cxxExit -ne 0) { throw "$CXX failed with exit code $cxxExit" }
+
+if (Get-Command objdump -ErrorAction SilentlyContinue) {
+    $dllImports = (& objdump -p dist\AudioStudio.exe | Select-String "DLL Name:") -join "`n"
+    Write-Host "Imported DLLs:`n$dllImports"
+    if ($dllImports -match "libstdc\+\+|libgcc|libwinpthread|msys-") {
+        throw "AudioStudio.exe must be statically linked without MinGW runtime DLL dependencies!"
+    }
+}
 
 $PkgDir = Join-Path $Root "dist\LIN4CRE-AudioStudio-win64"
 if (Test-Path $PkgDir) { Remove-Item -Recurse -Force $PkgDir }
@@ -82,7 +90,7 @@ Set-Content -Path (Join-Path $PkgDir "SHA256SUMS.txt") -Value $HashLines -Encodi
 
 $ZipPath = Join-Path $Root "dist\LIN4CRE-AudioStudio-win64.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-Compress-Archive -Path "$PkgDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
+Compress-Archive -Path "$PkgDir" -DestinationPath $ZipPath -CompressionLevel Optimal
 
 Write-Host "Built standalone package: $PkgDir"
 Write-Host "Built archive: $ZipPath"
