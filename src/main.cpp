@@ -226,6 +226,26 @@ int main(int argc, char** argv) {
   std::string smtc_path = find_asset_path(exe_dir, "src/win/smtc.ps1");
   std::string bt_watcher_path = find_asset_path(exe_dir, "src/win/bt_watcher.ps1");
 
+#ifdef _WIN32
+  {
+    std::error_code ec;
+    if (!fs::exists(fs::path(ui_dir) / "index.html", ec)) {
+      std::string msg =
+          "LIN4CRE Audio Studio could not find its UI assets folder ('ui\\index.html').\n\n"
+          "If you opened AudioStudio.exe directly inside a ZIP archive, Windows only unpacked the .exe.\n"
+          "Please run the Windows Installer (LIN4CRE-AudioStudio-Setup.exe) or extract the entire ZIP folder before launching.";
+      if (!headless && !verify_windows) {
+        std::wstring wmsg = ytl::utf8_to_wide(msg);
+        MessageBoxW(nullptr, wmsg.c_str(), L"LIN4CRE Audio Studio - Missing Assets", MB_ICONERROR | MB_OK);
+      } else {
+        std::cerr << msg << "\n";
+      }
+      if (single_instance) CloseHandle(single_instance);
+      return 1;
+    }
+  }
+#endif
+
   studio::library::MusicLibrary library(data_dir, catalog_path);
   library.load();
 
@@ -316,7 +336,17 @@ int main(int argc, char** argv) {
 
   studio::server::StudioServer server(engine, library, ui_dir, bridge);
   if (!server.start(preferred_port)) {
-    std::cerr << "Failed to start local StudioServer on 127.0.0.1: " << server.last_error() << "\n";
+    std::string err = "Failed to start local StudioServer on 127.0.0.1: " + server.last_error();
+    std::cerr << err << "\n";
+#ifdef _WIN32
+    if (!headless && !verify_windows) {
+      std::wstring werr = ytl::utf8_to_wide(err);
+      MessageBoxW(nullptr, werr.c_str(), L"LIN4CRE Audio Studio - Startup Error", MB_ICONERROR | MB_OK);
+    }
+    wasapi.stop();
+    if (single_instance) CloseHandle(single_instance);
+#endif
+    desktop.stop();
     return 1;
   }
 

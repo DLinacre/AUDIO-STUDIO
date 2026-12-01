@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LIN4CRE Audio Studio — Windows Installer &amp; Setup</title>
+  <meta name="description" content="Download the LIN4CRE Audio Studio Windows 10/11 (64-bit) installer: multi-speaker WASAPI sync, desktop wallpaper lyrics, and karaoke studio." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">LA</div>
+        <span>LIN4CRE Audio Studio</span>
+      </div>
+      <nav class="nav-links">
+        <a href="#install">Setup Steps</a>
+        <a href="#features">Features</a>
+        <a href="#screenshots">Screenshots</a>
+        <a href="#status">Hardware Status</a>
+        <a href="https://github.com/DLinacre/AUDIO-STUDIO">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <div class="badge">Pre-Release v1.0.0-dev &bull; Windows 10 / 11 (64-bit)</div>
+
+      <section class="hero">
+        <h1>Multi-speaker audio sync, desktop wallpaper lyrics, and karaoke in one Windows app.</h1>
+        <p class="lead">
+          Use the guided Windows Installer below so everything is placed in the right folder with Start Menu &amp; Desktop shortcuts and zero extra DLLs or runtimes required.
+        </p>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/LIN4CRE-AudioStudio-Setup.exe">
+            Download Windows Installer (.exe)
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/LIN4CRE-AudioStudio-win64.zip">
+            Portable ZIP (.zip)
+          </a>
+        </div>
+
+        <div class="sub-links">
+          <span>File: <code>LIN4CRE-AudioStudio-Setup.exe</code></span>
+          <span>&bull;</span>
+          <a href="https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/SHA256SUMS.txt">SHA-256 Checksums (<code>SHA256SUMS.txt</code>)</a>
+          <span>&bull;</span>
+          <a href="https://github.com/DLinacre/AUDIO-STUDIO/releases/tag/v1.0.0-dev">Release Notes</a>
+          <span>&bull;</span>
+          <a href="https://github.com/DLinacre/AUDIO-STUDIO/actions">CI Build &amp; Test Results</a>
+        </div>
+
+        <div class="ps-box">
+          <div class="ps-label">
+            <span>Optional: One-line PowerShell installer (downloads, verifies SHA-256, and opens Setup)</span>
+            <button class="copy-btn" id="copyBtn" type="button">Copy command</button>
+          </div>
+          <div class="ps-cmd-row">
+            <code id="psCmd">irm https://lin4cre-audio-studio.vercel.app/install.ps1 | iex</code>
+          </div>
+        </div>
+
+        <div class="hero-shot">
+          <img src="https://raw.githubusercontent.com/DLinacre/AUDIO-STUDIO/main/docs/screenshots/01-now-playing.png" alt="LIN4CRE Audio Studio Now Playing interface showing transport controls, lyrics stage, vocal deck, and status rail" />
+          <div class="caption">
+            Captured from live <code>AudioStudio.exe</code> on Windows CI (headless runner with no speakers or Bluetooth adapter attached, so status badges honestly report Standby / No BT adapter).
+          </div>
+        </div>
+      </section>
+
+      <section id="install">
+        <h2>3-Step Setup on Windows 10 / 11</h2>
+        <p class="section-sub">
+          Unlike opening files directly inside an unextracted ZIP archive, <strong>LIN4CRE-AudioStudio-Setup.exe</strong> installs the statically linked binary alongside its UI, data, and Windows scripts automatically.
+        </p>
+
+        <div class="grid-3">
+          <div class="card">
+            <span class="step-num">Step 1</span>
+            <h3>Run the Installer</h3>
+            <p>Download and double-click <code>LIN4CRE-AudioStudio-Setup.exe</code>. It installs cleanly to your user Programs folder without needing extra runtimes.</p>
+          </div>
+          <div class="card">
+            <span class="step-num">Step 2</span>
+            <h3>Pass Windows SmartScreen</h3>
+            <p>Because <code>v1.0.0-dev</code> is an unsigned pre-release build, click <strong>More info</strong> &rarr; <strong>Run anyway</strong> if Windows Defender SmartScreen prompts.</p>
+          </div>
+          <div class="card">
+            <span class="step-num">Step 3</span>
+            <h3>Pick Speakers &amp; Test</h3>
+            <p>Leave <strong>Launch LIN4CRE Audio Studio</strong> checked at the end. It adds a system tray icon and opens the local studio control panel in Microsoft Edge.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="features">
+        <h2>What It Does</h2>
+        <p class="section-sub">All audio DSP, localhost web UI, and timing run locally on your Windows PC with zero telemetry.</p>
+        <div class="grid-3">
+          <div class="card">
+            <h3>Multi-Speaker ASRC Sync</h3>
+            <p>Play across wired, USB, and Bluetooth speakers simultaneously with continuous drift tracking across mixed 44.1 / 48 / 96 kHz clocks and microphone relative-delay calibration.</p>
+          </div>
+          <div class="card">
+            <h3>Desktop Wallpaper Lyrics</h3>
+            <p>Renders timed lyrics transparently behind your desktop icons (<code>Progman</code> / <code>WorkerW</code>) with LRCLIB search, manual LRC editing, and Windows SMTC tracking.</p>
+          </div>
+          <div class="card">
+            <h3>Karaoke &amp; Local Library</h3>
+            <p>Import WAV/MP3/FLAC tracks, shift key without changing tempo, generate Linkwitz-Riley centre-vocal reduced instrumentals, monitor live mic pitch, and record WAV takes.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="screenshots">
+        <h2>Live Windows Screenshots</h2>
+        <p class="section-sub">Real screenshots of <code>AudioStudio.exe</code> (no mockups or fabricated hardware).</p>
+        <div class="grid-2">
+          <div class="shot-card">
+            <img src="https://raw.githubusercontent.com/DLinacre/AUDIO-STUDIO/main/docs/screenshots/02-audio-routing.png" alt="Audio Routing tab with mode controls, Bluetooth auto-discovery, and microphone delay calibration" />
+            <div class="caption">Audio Routing: Studio Transport vs Loopback Mirror, Bluetooth discovery, and acoustic calibration.</div>
+          </div>
+          <div class="shot-card">
+            <img src="https://raw.githubusercontent.com/DLinacre/AUDIO-STUDIO/main/docs/screenshots/03-desktop-lyrics.png" alt="Desktop Lyrics tab with Windows WorkerW wallpaper overlay settings and LRCLIB search" />
+            <div class="caption">Desktop Lyrics: transparent wallpaper overlay controls, LRCLIB lookup, and manual LRC editor.</div>
+          </div>
+          <div class="shot-card">
+            <img src="https://raw.githubusercontent.com/DLinacre/AUDIO-STUDIO/main/docs/screenshots/04-karaoke-studio.png" alt="Karaoke Studio tab with live pitch monitor, mic FX presets, WAV recorder, and Whisper settings" />
+            <div class="caption">Karaoke Studio: live YIN mic pitch monitor, studio FX presets, WAV recording, and optional local Whisper.</div>
+          </div>
+          <div class="shot-card">
+            <img src="https://raw.githubusercontent.com/DLinacre/AUDIO-STUDIO/main/docs/screenshots/05-diagnostics-settings.png" alt="Diagnostics and Settings tab showing endpoint telemetry table and UI theme switcher" />
+            <div class="caption">Diagnostics &amp; Settings: per-speaker drift, buffer depth, underrun counters, and UI themes.</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="status">
+        <h2>Current Testing &amp; Known Limitations</h2>
+        <div class="notice">
+          <strong>Honest Pre-Release Status (<code>v1.0.0-dev</code>):</strong> Automated C++ ASan/UBSan tests, JS UI smoke checks, static Windows UCRT64 builds, installer verification, and headless <code>--verify-windows</code> runtime probes all pass in CI. Physical Windows 10/11 hardware tests with real speakers, Bluetooth headsets, microphones, and Explorer wallpaper layers (<code>W1&ndash;W7</code>) still need local testing on a real Windows PC. Run <code>.\scripts\verify_windows.ps1 -WithChime -Interactive</code> from the installed Start Menu shortcut or folder to probe your hardware.
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>LIN4CRE Audio Studio &bull; MIT License</span>
+      <span>
+        <a href="https://github.com/DLinacre/AUDIO-STUDIO">Source Code</a> &bull;
+        <a href="https://github.com/DLinacre/AUDIO-STUDIO/releases">Releases</a> &bull;
+        <a href="https://github.com/DLinacre/AUDIO-STUDIO/issues">Report an Issue</a>
+      </span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      var cmdEl = document.getElementById("psCmd");
+      var copyBtn = document.getElementById("copyBtn");
+      var origin = (window.location && window.location.origin && window.location.origin.startsWith("http"))
+        ? window.location.origin
+        : "https://github.com/DLinacre/AUDIO-STUDIO";
+      var psCommand = "irm " + origin + "/install.ps1 | iex";
+      cmdEl.textContent = psCommand;
+      copyBtn.addEventListener("click", function () {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(psCommand).then(function () {
+            copyBtn.textContent = "Copied!";
+            setTimeout(function () { copyBtn.textContent = "Copy command"; }, 1800);
+          });
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

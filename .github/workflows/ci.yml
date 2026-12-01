@@ -122,3 +122,37 @@ jobs:
             Write-Host "::error::$($_.Exception.Message)"
             throw
           }
+
+      - name: Build & Verify Windows Installer (LIN4CRE-AudioStudio-Setup.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)" }
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+          & $iscc "installer\AudioStudio.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed ($LASTEXITCODE)" }
+          if (-not (Test-Path "dist\LIN4CRE-AudioStudio-Setup.exe")) { throw "Missing dist\LIN4CRE-AudioStudio-Setup.exe" }
+
+          # Test silent install into a clean folder WITHOUT MSYS2 on PATH
+          $installDir = Join-Path $env:RUNNER_TEMP "audiostudio_installed"
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+          $inst = Start-Process -FilePath "dist\LIN4CRE-AudioStudio-Setup.exe" -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir") -Wait -PassThru
+          if ($inst.ExitCode -ne 0) { throw "Installer failed ($($inst.ExitCode))" }
+          $installedExe = Join-Path $installDir "AudioStudio.exe"
+          if (-not (Test-Path $installedExe)) { throw "Installed AudioStudio.exe missing" }
+          if (-not (Test-Path (Join-Path $installDir "ui\index.html"))) { throw "Installed ui\index.html missing" }
+
+          # Verify installed binary launches cleanly without MSYS2 on PATH
+          $savedPath = $env:PATH
+          try {
+            $env:PATH = "C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0"
+            $p = Start-Process -FilePath $installedExe -ArgumentList @("--verify-windows", "--report", (Join-Path $env:RUNNER_TEMP "installed_probe.txt")) -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) { throw "Installed AudioStudio.exe --verify-windows failed ($($p.ExitCode))" }
+          } finally {
+            $env:PATH = $savedPath
+          }
+          Write-Host "VERIFIED INSTALLER + CLEAN-PATH LAUNCH PASS"
