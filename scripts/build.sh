@@ -20,7 +20,7 @@ echo "=== Cross-Compiling Windows x64 GUI Binary (dist/AudioStudio.exe) ==="
 "$PYTHON_BIN" -m ziglang c++ -target x86_64-windows-gnu -std=c++17 -O2 -Wall -Wextra -Werror \
   src/audio/formats.cpp src/audio/dsp.cpp src/audio/engine.cpp \
   src/audio/bluetooth_discovery.cpp src/audio/wasapi_backend.cpp \
-  src/core/core.cc src/karaoke/vocal_processor.cpp src/library/library.cpp \
+  src/core/core.cc src/core/updater.cpp src/karaoke/vocal_processor.cpp src/library/library.cpp \
   src/copilot/copilot.cpp src/server/studio_server.cpp src/win/desktop_lyrics.cpp \
   src/main.cpp .build/win/app.res \
   -DNOMINMAX -Wl,--subsystem,windows \
@@ -55,7 +55,7 @@ cp data/catalog.json "$PKG_DIR/data/"
 cp src/win/smtc.ps1 "$PKG_DIR/src/win/"
 cp src/win/bt_watcher.ps1 "$PKG_DIR/src/win/"
 cp scripts/verify_windows.ps1 "$PKG_DIR/scripts/"
-cp LICENSE THIRD_PARTY_LICENSES.md README.md VERSION "$PKG_DIR/"
+cp LICENSE THIRD_PARTY_LICENSES.md README.md VERSION RELEASE_CHANNEL "$PKG_DIR/"
 cp docs/WINDOWS_VERIFICATION.md docs/ARCHITECTURE_AUDIO_SYNC.md "$PKG_DIR/docs/"
 
 cat > "$PKG_DIR/Launch Audio Studio.bat" <<'BAT'
@@ -66,7 +66,7 @@ BAT
 
 (
   cd "$PKG_DIR"
-  sha256sum AudioStudio.exe "Launch Audio Studio.bat" ui/* data/catalog.json src/win/* scripts/verify_windows.ps1 docs/* LICENSE THIRD_PARTY_LICENSES.md README.md VERSION > SHA256SUMS.txt
+  sha256sum AudioStudio.exe "Launch Audio Studio.bat" ui/* data/catalog.json src/win/* scripts/verify_windows.ps1 docs/* LICENSE THIRD_PARTY_LICENSES.md README.md VERSION RELEASE_CHANNEL > SHA256SUMS.txt
 )
 
 "$PYTHON_BIN" - <<'PY'

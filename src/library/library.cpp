@@ -311,6 +311,9 @@ bool MusicLibrary::load() {
       if (const auto* v = j.find("copilot_speech_enabled")) settings_.copilot_speech_enabled = v->b;
       settings_.whisper_exe_path = j.get_str("whisper_exe_path");
       settings_.whisper_model_path = j.get_str("whisper_model_path");
+      if (const auto* v = j.find("auto_check_updates")) settings_.auto_check_updates = v->b;
+      if (const auto* v = j.find("auto_install_updates")) settings_.auto_install_updates = v->b;
+      if (const auto* v = j.find("include_prerelease_updates")) settings_.include_prerelease_updates = v->b;
 
       settings_.endpoints.clear();
       if (const auto* eps = j.find("endpoints")) {
@@ -439,6 +442,9 @@ bool MusicLibrary::save_settings_locked() {
      << "  \"copilot_speech_enabled\": " << (settings_.copilot_speech_enabled ? "true" : "false") << ",\n"
      << "  \"whisper_exe_path\": \"" << json_escape(settings_.whisper_exe_path) << "\",\n"
      << "  \"whisper_model_path\": \"" << json_escape(settings_.whisper_model_path) << "\",\n"
+     << "  \"auto_check_updates\": " << (settings_.auto_check_updates ? "true" : "false") << ",\n"
+     << "  \"auto_install_updates\": " << (settings_.auto_install_updates ? "true" : "false") << ",\n"
+     << "  \"include_prerelease_updates\": " << (settings_.include_prerelease_updates ? "true" : "false") << ",\n"
      << "  \"endpoints\": [\n";
   for (size_t i = 0; i < settings_.endpoints.size(); ++i) {
     const auto& c = settings_.endpoints[i];

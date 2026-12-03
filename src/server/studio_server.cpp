@@ -830,8 +830,15 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "\"copilot_enabled\":" << (settings.copilot_enabled ? "true" : "false") << ","
        << "\"copilot_backend\":\"" << studio::library::json_escape(settings.copilot_backend) << "\","
        << "\"copilot_endpoint\":\"" << studio::library::json_escape(settings.copilot_endpoint) << "\","
-       << "\"copilot_model\":\"" << studio::library::json_escape(settings.copilot_model) << "\""
-       << "}}";
+       << "\"copilot_model\":\"" << studio::library::json_escape(settings.copilot_model) << "\","
+       << "\"auto_check_updates\":" << (settings.auto_check_updates ? "true" : "false") << ","
+       << "\"auto_install_updates\":" << (settings.auto_install_updates ? "true" : "false") << ","
+       << "\"include_prerelease_updates\":" << (settings.include_prerelease_updates ? "true" : "false")
+       << "},\"update\":"
+       << (bridge_.get_update_status_json
+               ? bridge_.get_update_status_json()
+               : "{\"current_version\":\"1.0.0-dev\",\"current_channel\":\"development\",\"state\":\"idle\",\"update_available\":false,\"busy\":false,\"support_url\":\"https://www.paypal.me/dlinacre16\",\"site_url\":\"https://lin4cre-audio-studio.vercel.app\"}")
+       << "}";
     return json_resp(200, os.str());
   }
 
@@ -1675,9 +1682,40 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     if (const auto* v = body_json.find("copilot_use_gpu")) s.copilot_use_gpu = v->b;
     if (const auto* v = body_json.find("copilot_speech_enabled")) s.copilot_speech_enabled = v->b;
     if (const auto* v = body_json.find("global_bypass_dsp")) s.global_bypass_dsp = v->b;
+    if (const auto* v = body_json.find("auto_check_updates")) s.auto_check_updates = v->b;
+    if (const auto* v = body_json.find("auto_install_updates")) s.auto_install_updates = v->b;
+    if (const auto* v = body_json.find("include_prerelease_updates")) s.include_prerelease_updates = v->b;
     library_.update_settings(s);
     if (bridge_.apply_settings) bridge_.apply_settings(s);
     return json_resp(200, "{\"ok\":true}");
+  }
+
+  if (req.method == "GET" && req.path == "/api/updates") {
+    std::string st = bridge_.get_update_status_json
+                         ? bridge_.get_update_status_json()
+                         : "{\"current_version\":\"1.0.0-dev\",\"current_channel\":\"development\",\"state\":\"idle\",\"update_available\":false,\"busy\":false,\"support_url\":\"https://www.paypal.me/dlinacre16\",\"site_url\":\"https://lin4cre-audio-studio.vercel.app\"}";
+    return json_resp(200, "{\"ok\":true,\"update\":" + st + "}");
+  }
+
+  if (req.method == "POST" && req.path == "/api/updates/check") {
+    bool started = bridge_.trigger_update_check ? bridge_.trigger_update_check() : false;
+    std::string st = bridge_.get_update_status_json ? bridge_.get_update_status_json() : "{}";
+    return json_resp(200, "{\"ok\":true,\"started\":" + std::string(started ? "true" : "false") + ",\"update\":" + st + "}");
+  }
+
+  if (req.method == "POST" && req.path == "/api/updates/install") {
+    bool started = bridge_.trigger_update_install ? bridge_.trigger_update_install() : false;
+    std::string st = bridge_.get_update_status_json ? bridge_.get_update_status_json() : "{}";
+    if (!started) {
+      return json_resp(409, "{\"ok\":false,\"error\":\"No verified update ready or updater is busy.\",\"update\":" + st + "}");
+    }
+    return json_resp(200, "{\"ok\":true,\"started\":true,\"update\":" + st + "}");
+  }
+
+  if (req.method == "POST" && req.path == "/api/updates/cancel") {
+    if (bridge_.trigger_update_cancel) bridge_.trigger_update_cancel();
+    std::string st = bridge_.get_update_status_json ? bridge_.get_update_status_json() : "{}";
+    return json_resp(200, "{\"ok\":true,\"update\":" + st + "}");
   }
 
   return json_error(404, "Unknown API route: " + req.path);

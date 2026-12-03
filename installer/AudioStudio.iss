@@ -1,18 +1,20 @@
 #define MyAppName "LIN4CRE Audio Studio"
 #define MyAppVersion "1.0.0-dev"
 #define MyAppPublisher "LIN4CRE"
-#define MyAppURL "https://github.com/DLinacre/AUDIO-STUDIO"
+#define MyAppURL "https://lin4cre-audio-studio.vercel.app"
+#define MyAppRepoURL "https://github.com/DLinacre/AUDIO-STUDIO"
 #define MyAppExeName "AudioStudio.exe"
 
 [Setup]
 AppId={{B8F7C6D5-4E2A-4D1B-9F0C-8A7E6D5C4B3A}
+AppMutex=Local\LIN4CRE_AudioStudio_SingleInstance
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
-AppSupportURL={#MyAppURL}/issues
-AppUpdatesURL={#MyAppURL}/releases
+AppSupportURL={#MyAppRepoURL}/issues
+AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\LIN4CRE Audio Studio
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes

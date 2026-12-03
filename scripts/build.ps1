@@ -37,7 +37,7 @@ $ErrorActionPreference = "Continue"
 & $CXX -std=c++17 -O2 -Wall -Wextra -Werror `
   src\audio\formats.cpp src\audio\dsp.cpp src\audio\engine.cpp `
   src\audio\bluetooth_discovery.cpp src\audio\wasapi_backend.cpp `
-  src\core\core.cc src\karaoke\vocal_processor.cpp src\library\library.cpp `
+  src\core\core.cc src\core\updater.cpp src\karaoke\vocal_processor.cpp src\library\library.cpp `
   src\copilot\copilot.cpp src\server\studio_server.cpp src\win\desktop_lyrics.cpp `
   src\main.cpp @ResArgs `
   -DNOMINMAX -mwindows -static -static-libgcc -static-libstdc++ `
@@ -71,7 +71,7 @@ Copy-Item "src\win\smtc.ps1" -Destination (Join-Path $PkgDir "src\win")
 Copy-Item "src\win\bt_watcher.ps1" -Destination (Join-Path $PkgDir "src\win")
 Copy-Item "scripts\verify_windows.ps1" -Destination (Join-Path $PkgDir "scripts")
 Copy-Item "docs\WINDOWS_VERIFICATION.md", "docs\ARCHITECTURE_AUDIO_SYNC.md" -Destination (Join-Path $PkgDir "docs")
-Copy-Item "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md", "VERSION" -Destination $PkgDir
+Copy-Item "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md", "VERSION", "RELEASE_CHANNEL" -Destination $PkgDir
 
 $LaunchBat = @"
 @echo off

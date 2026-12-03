@@ -9,11 +9,18 @@ Play music across multiple Windows speakers in sync, show transparent lyrics on 
 ## Downloads & Setup (Windows 10 / 11 64-bit)
 
 - **[Download Windows Installer (`LIN4CRE-AudioStudio-Setup.exe`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/LIN4CRE-AudioStudio-Setup.exe)** *(Recommended)* — Guided Windows installer with zero extra DLLs or runtimes required. Installs `AudioStudio.exe` and all UI/script assets cleanly and adds Start Menu & Desktop shortcuts.
-- **[Setup & Download Website (Vercel)](https://lin4cre-audio-studio.vercel.app)** — Web download portal & 3-step Windows setup guide.
+- **[Setup & Download Website (Vercel)](https://lin4cre-audio-studio.vercel.app)** — Web download portal, changelog, honesty matrix & 3-step Windows setup guide.
 - **[Download Windows x64 Portable ZIP (`LIN4CRE-AudioStudio-win64.zip`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/LIN4CRE-AudioStudio-win64.zip)** — Portable archive (extract the full folder before launching `AudioStudio.exe`).
-- **[Download SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/SHA256SUMS.txt)**
+- **[Download SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/SHA256SUMS.txt)** &middot; **[Auto-Updater Metadata (`version.json`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0-dev/version.json)**
+- **[♥ Show Support on PayPal (`paypal.me/dlinacre16`)](https://www.paypal.me/dlinacre16)** — Free forever: no ads, no paid tier, no account, nothing locked.
 - **[View All Releases](https://github.com/DLinacre/AUDIO-STUDIO/releases)**
 - **[View Build and Test Results](https://github.com/DLinacre/AUDIO-STUDIO/actions)**
+
+### Verified In-App Auto-Updater
+Audio Studio includes a built-in updater in **Diagnostics & Settings** (and the System Tray menu):
+- Queries GitHub Releases for `version.json` on startup (and on demand),
+- Downloads `LIN4CRE-AudioStudio-Setup.exe` only from official `https://github.com/DLinacre/AUDIO-STUDIO/releases/download/...` URLs,
+- Verifies exact byte length and FIPS 180-4 **SHA-256** digest before running silent upgrade (`/SILENT /SUPPRESSMSGBOXES /NORESTART`) and relaunching, deleting any partial or mismatched download.
 
 ---
 

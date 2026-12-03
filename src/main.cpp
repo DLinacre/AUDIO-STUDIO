@@ -1,5 +1,6 @@
 #include "audio/engine.h"
 #include "audio/wasapi_backend.h"
+#include "core/updater.h"
 #include "library/library.h"
 #include "server/studio_server.h"
 #include "win/desktop_lyrics.h"
@@ -73,18 +74,32 @@ std::string find_asset_path(const std::string& exe_dir, const std::string& rel) 
   return p1.string();
 }
 
+std::string read_trimmed_file_or(const std::string& path, const std::string& fallback) {
+  std::ifstream in(path);
+  if (!in) return fallback;
+  std::string line;
+  std::getline(in, line);
+  std::string v = ytl::trim(line);
+  return v.empty() ? fallback : v;
+}
+
 #ifdef _WIN32
 constexpr UINT WM_TRAYICON = WM_APP + 42;
 constexpr UINT ID_TRAY_OPEN = 1001;
 constexpr UINT ID_TRAY_PAUSE = 1002;
 constexpr UINT ID_TRAY_TEST_TONE = 1003;
 constexpr UINT ID_TRAY_REATTACH = 1004;
+constexpr UINT ID_TRAY_CHECK_UPDATE = 1006;
+constexpr UINT ID_TRAY_SUPPORT = 1007;
 constexpr UINT ID_TRAY_QUIT = 1005;
+
+std::atomic<HWND> g_tray_hwnd{nullptr};
 
 struct TrayState {
   studio::audio::AudioEngine* engine = nullptr;
   studio::audio::WasapiBackend* wasapi = nullptr;
   studio::win::DesktopLyricsManager* desktop = nullptr;
+  studio::updater::UpdateManager* updater = nullptr;
   std::string ui_url;
   NOTIFYICONDATAW nid{};
 };
@@ -121,6 +136,9 @@ LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(menu, MF_STRING, ID_TRAY_TEST_TONE, L"Play Sync Test Chime");
         AppendMenuW(menu, MF_STRING, ID_TRAY_REATTACH, L"Retry Desktop Lyrics Attach");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, ID_TRAY_CHECK_UPDATE, L"Check for Updates");
+        AppendMenuW(menu, MF_STRING, ID_TRAY_SUPPORT, L"Show Support (PayPal)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, L"Quit Audio Studio");
         SetForegroundWindow(hwnd);
         TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
@@ -141,6 +159,14 @@ LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
           case ID_TRAY_REATTACH:
             if (st->desktop) st->desktop->retry_attach();
+            break;
+          case ID_TRAY_CHECK_UPDATE:
+            if (st->updater) st->updater->check_now(false);
+            launch_studio_window(st->ui_url);
+            break;
+          case ID_TRAY_SUPPORT:
+            ShellExecuteW(nullptr, L"open", L"https://www.paypal.me/dlinacre16",
+                          nullptr, nullptr, SW_SHOWNORMAL);
             break;
           case ID_TRAY_QUIT:
             g_quit.store(true);
@@ -312,6 +338,19 @@ int main(int argc, char** argv) {
   studio::win::DesktopLyricsManager desktop(engine, library, smtc_path);
   desktop.start();
 
+  std::string app_version = read_trimmed_file_or(find_asset_path(exe_dir, "VERSION"), "1.0.0-dev");
+  std::string app_channel = read_trimmed_file_or(find_asset_path(exe_dir, "RELEASE_CHANNEL"), "development");
+  studio::updater::UpdateManager updater(app_version, app_channel, exe_dir);
+  updater.set_preferences(settings.auto_check_updates, settings.auto_install_updates,
+                          settings.include_prerelease_updates);
+  updater.set_shutdown_callback([]() {
+    g_quit.store(true);
+#ifdef _WIN32
+    HWND h = g_tray_hwnd.load();
+    if (h) PostMessageW(h, WM_CLOSE, 0, 0);
+#endif
+  });
+
   studio::server::DesktopLyricsBridge bridge;
   bridge.get_context = [&desktop]() { return desktop.get_context(); };
   bridge.get_active_lyrics = [&desktop]() { return desktop.get_active_lyrics(); };
@@ -326,8 +365,17 @@ int main(int argc, char** argv) {
                                        const std::string& artist, const ytl::Lyrics& lyr, int off) {
     desktop.set_studio_track(id, title, artist, lyr, off);
   };
-  bridge.apply_settings = [&desktop](const studio::library::StudioSettings& s) { desktop.apply_settings(s); };
+  bridge.apply_settings = [&desktop, &updater](const studio::library::StudioSettings& s) {
+    desktop.apply_settings(s);
+    updater.set_preferences(s.auto_check_updates, s.auto_install_updates, s.include_prerelease_updates);
+  };
   bridge.retry_desktop_attach = [&desktop]() { desktop.retry_attach(); };
+  bridge.get_update_status_json = [&updater]() { return updater.status_json(); };
+  bridge.trigger_update_check = [&updater, &library]() {
+    return updater.check_now(library.get_settings().auto_install_updates);
+  };
+  bridge.trigger_update_install = [&updater]() { return updater.download_and_install(); };
+  bridge.trigger_update_cancel = [&updater]() { updater.cancel(); };
 #ifdef _WIN32
   bridge.refresh_audio_endpoints = [&wasapi]() { wasapi.refresh_devices_async(); };
   bridge.enumerate_devices = [&wasapi]() { return wasapi.enumerate_devices(); };
@@ -523,6 +571,7 @@ int main(int argc, char** argv) {
     tray.engine = &engine;
     tray.wasapi = &wasapi;
     tray.desktop = &desktop;
+    tray.updater = &updater;
     tray.ui_url = server.authorized_ui_url();
 
     WNDCLASSEXW wc{};
@@ -537,6 +586,7 @@ int main(int argc, char** argv) {
     HWND tray_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                                      wc.lpszClassName, L"LIN4CRE Audio Studio",
                                      WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+    g_tray_hwnd.store(tray_hwnd);
     HDEVNOTIFY dev_notify_audio = nullptr;
     HDEVNOTIFY dev_notify_bth = nullptr;
     if (tray_hwnd) {
@@ -564,12 +614,18 @@ int main(int argc, char** argv) {
 
     launch_studio_window(server.authorized_ui_url());
 
+    if (settings.auto_check_updates) {
+      updater.check_now(settings.auto_install_updates);
+    }
+
     MSG msg;
     while (!g_quit.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
     }
 
+    updater.cancel();
+    g_tray_hwnd.store(nullptr);
     if (dev_notify_audio) UnregisterDeviceNotification(dev_notify_audio);
     if (dev_notify_bth) UnregisterDeviceNotification(dev_notify_bth);
     if (tray_hwnd) {
