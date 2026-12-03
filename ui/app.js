@@ -96,18 +96,28 @@ function drawBars(canvasId, bins, barCountOverride = 0) {
   const ctx = cv.getContext("2d");
   const w = cv.width, h = cv.height;
   ctx.clearRect(0, 0, w, h);
-  if (!bins || !bins.length) return;
+
+  const accent = getComputedStyle(document.body).getPropertyValue("--accent").trim() || "#3b82f6";
+  ctx.fillStyle = accent;
+
+  if (!bins || !bins.length) {
+    ctx.globalAlpha = 0.25;
+    ctx.fillRect(2, h - 3, w - 4, 2);
+    ctx.globalAlpha = 1;
+    return;
+  }
 
   const count = barCountOverride || bins.length;
   const bw = w / count;
-  ctx.fillStyle = "#3b82f6";
-
   for (let i = 0; i < count; i++) {
     const srcIdx = Math.min(bins.length - 1, Math.floor((i * bins.length) / count));
-    const val = Math.min(1, Math.max(0.05, bins[srcIdx] * 2.5));
+    const raw = Number(bins[srcIdx] || 0);
+    const val = Math.min(1, Math.max(0.06, raw * 2.5));
     const bh = val * (h - 6);
+    ctx.globalAlpha = raw > 0.01 ? 0.95 : 0.28;
     ctx.fillRect(i * bw + 2, h - bh, Math.max(2, bw - 4), bh);
   }
+  ctx.globalAlpha = 1;
 }
 
 function updateCalibrationSelectors(endpoints, devices) {
@@ -336,6 +346,9 @@ function renderRailDevices(endpoints, devices, stateObj = null) {
 
       const lbl = el("label", "btn-row");
       lbl.style.flexShrink = "0";
+      const srcPill = el("span", "badge badge-accent", "Source");
+      srcPill.dataset.role = "srcPill";
+      srcPill.title = "Windows plays directly to this speaker; Audio Studio captures it and mirrors to other speakers you turn on";
       const chk = el("input");
       chk.type = "checkbox";
       chk.className = "switch";
@@ -355,6 +368,10 @@ function renderRailDevices(endpoints, devices, stateObj = null) {
             showToast(err.message, true);
           });
       });
+      const showSrcBadge = isLoopback && !!ep.is_primary;
+      srcPill.classList.toggle("hidden", !showSrcBadge);
+      chk.classList.toggle("hidden", showSrcBadge);
+      lbl.appendChild(srcPill);
       lbl.appendChild(chk);
 
       item.appendChild(left);
@@ -364,6 +381,7 @@ function renderRailDevices(endpoints, devices, stateObj = null) {
       const led = item.querySelector('[data-role="led"]');
       const nameDiv = item.querySelector('[data-role="name"]');
       const subDiv = item.querySelector('[data-role="sub"]');
+      const srcPill = item.querySelector('[data-role="srcPill"]');
       const chk = item.querySelector('[data-role="chk"]');
       const nextLed = `led ${ledCls}`;
       if (led && led.className !== nextLed) led.className = nextLed;
@@ -374,7 +392,10 @@ function renderRailDevices(endpoints, devices, stateObj = null) {
       }
       const nextSub = `${roleTag} · ${srText}`;
       if (subDiv && subDiv.textContent !== nextSub) subDiv.textContent = nextSub;
+      const showSrcBadge = isLoopback && !!ep.is_primary;
+      if (srcPill) srcPill.classList.toggle("hidden", !showSrcBadge);
       if (chk) {
+        chk.classList.toggle("hidden", showSrcBadge);
         if (document.activeElement !== chk) chk.checked = !!ep.enabled;
         chk.disabled = ep.is_connected === false;
       }
@@ -395,8 +416,13 @@ function renderEndpoints(endpoints) {
     wrap.appendChild(card);
     return;
   }
+  const isLoopback = !lastState || lastState.mode === "loopback";
   endpoints.forEach(ep => {
-    const row = el("div", "endpoint-row" + (ep.is_bluetooth ? " is-bt" : ""));
+    const cls = "endpoint-row"
+      + (ep.is_bluetooth ? " is-bt" : "")
+      + (ep.is_primary ? " is-primary" : "")
+      + (!ep.is_primary && ep.enabled ? " is-mirrored" : "");
+    const row = el("div", cls);
     const typeLabel = ep.is_bluetooth
       ? (ep.bt_profile_label || (ep.is_hands_free ? "BT Hands-Free (HFP)" : "Bluetooth"))
       : "Wired";
@@ -406,7 +432,8 @@ function renderEndpoints(endpoints) {
     const top = el("div", "endpoint-top");
     const infoRow = el("div", "btn-row");
     infoRow.appendChild(el("strong", "", ep.name || ep.id));
-    if (ep.is_primary) infoRow.appendChild(el("span", "badge badge-accent", "Windows Source"));
+    if (ep.is_primary) infoRow.appendChild(el("span", "badge badge-accent", isLoopback ? "Windows Source" : "Primary"));
+    else if (ep.enabled) infoRow.appendChild(el("span", "badge badge-ok", "Mirrored"));
     infoRow.appendChild(el("span", `badge ${stateCls}`, epState || "unknown"));
     infoRow.appendChild(el("span", "badge", typeLabel));
     const srText = ep.sample_rate > 0 ? `${ep.sample_rate} Hz` : "Rate unknown";
@@ -422,24 +449,30 @@ function renderEndpoints(endpoints) {
         refreshState();
       }).catch(err => showToast(err.message, true)));
 
-    const enLbl = el("label", "switch-row");
-    const enChk = el("input");
-    enChk.type = "checkbox";
-    enChk.className = "switch";
-    enChk.checked = !!ep.enabled;
-    enChk.disabled = ep.is_connected === false;
-    enChk.addEventListener("change", e =>
-      api("POST", "/api/routing/endpoint", { id: ep.id, enabled: e.target.checked }).then(() => {
-        lastEndpointSignature = "";
-        refreshState();
-      }).catch(err => {
-        e.target.checked = !e.target.checked;
-        showToast(err.message, true);
-      }));
-    enLbl.appendChild(enChk);
-    enLbl.appendChild(el("span", "", ep.enabled ? "On" : "Off"));
-    actRow.appendChild(priBtn);
-    actRow.appendChild(enLbl);
+    if (isLoopback && ep.is_primary) {
+      const capTag = el("span", "hint", "Captured directly by Windows");
+      actRow.appendChild(priBtn);
+      actRow.appendChild(capTag);
+    } else {
+      const enLbl = el("label", "switch-row");
+      const enChk = el("input");
+      enChk.type = "checkbox";
+      enChk.className = "switch";
+      enChk.checked = !!ep.enabled;
+      enChk.disabled = ep.is_connected === false;
+      enChk.addEventListener("change", e =>
+        api("POST", "/api/routing/endpoint", { id: ep.id, enabled: e.target.checked }).then(() => {
+          lastEndpointSignature = "";
+          refreshState();
+        }).catch(err => {
+          e.target.checked = !e.target.checked;
+          showToast(err.message, true);
+        }));
+      enLbl.appendChild(enChk);
+      enLbl.appendChild(el("span", "", ep.enabled ? "On" : "Off"));
+      actRow.appendChild(priBtn);
+      actRow.appendChild(enLbl);
+    }
 
     top.appendChild(infoRow);
     top.appendChild(actRow);
@@ -473,12 +506,35 @@ function renderEndpoints(endpoints) {
       return l;
     };
 
-    const curVol = (ep.volume !== undefined) ? ep.volume : 1.0;
+    const curVol = (ep.volume !== undefined) ? Number(ep.volume) : 1.0;
     const curCh = (ep.channel_mode !== undefined) ? ep.channel_mode : 0;
     const curClarity = (ep.clarity !== undefined) ? ep.clarity : 0;
 
-    ctrls.appendChild(mkInput("Volume", { type: "range", min: "0", max: "1.5", step: "0.05", value: curVol }, "change", e =>
-      api("POST", "/api/routing/endpoint", { id: ep.id, volume: Number(e.target.value) }).catch(err => showToast(err.message, true))));
+    const volLbl = el("label");
+    const volHead = el("span", "", `Volume (${Math.round(curVol * 100)}%)`);
+    const volInp = el("input");
+    volInp.type = "range";
+    volInp.min = "0";
+    volInp.max = "1.5";
+    volInp.step = "0.05";
+    volInp.value = String(curVol);
+    let volTimer = null;
+    volInp.addEventListener("input", e => {
+      const val = Number(e.target.value);
+      volHead.textContent = `Volume (${Math.round(val * 100)}%)`;
+      clearTimeout(volTimer);
+      volTimer = setTimeout(() => {
+        api("POST", "/api/routing/endpoint", { id: ep.id, volume: val }).catch(err => showToast(err.message, true));
+      }, 60);
+    });
+    volInp.addEventListener("change", e => {
+      clearTimeout(volTimer);
+      api("POST", "/api/routing/endpoint", { id: ep.id, volume: Number(e.target.value) }).catch(err => showToast(err.message, true));
+    });
+    volLbl.appendChild(volHead);
+    volLbl.appendChild(volInp);
+    ctrls.appendChild(volLbl);
+
     ctrls.appendChild(mkInput("Delay Offset (ms)", { type: "number", step: "5", value: ep.user_offset_ms || 0 }, "change", e =>
       api("POST", "/api/routing/endpoint", { id: ep.id, user_offset_ms: Number(e.target.value) }).catch(err => showToast(err.message, true))));
     ctrls.appendChild(mkInput("Bluetooth Latency (ms)", { type: "number", step: "10", min: "0", max: "600", value: ep.bluetooth_latency_ms || 0 }, "change", e =>
@@ -566,6 +622,38 @@ async function refreshState() {
       if (cb && document.activeElement !== cb) cb.checked = followVal;
     });
 
+    const masterVolEl = document.getElementById("masterVolSlider");
+    if (masterVolEl && document.activeElement !== masterVolEl && s.master_volume !== undefined) {
+      masterVolEl.value = String(s.master_volume);
+    }
+
+    const copilotChk = document.getElementById("copilotEnableChk");
+    if (copilotChk && document.activeElement !== copilotChk && s.settings.copilot_enabled !== undefined) {
+      copilotChk.checked = !!s.settings.copilot_enabled;
+    }
+    const dlModeEl = document.getElementById("dlModeSelect");
+    if (dlModeEl && document.activeElement !== dlModeEl && s.settings.desktop_mode) {
+      dlModeEl.value = s.settings.desktop_mode;
+    }
+    const dlFollowEl = document.getElementById("dlFollowSelect");
+    if (dlFollowEl && document.activeElement !== dlFollowEl && s.settings.media_follow_mode) {
+      dlFollowEl.value = s.settings.media_follow_mode;
+    }
+    const dlThemeEl = document.getElementById("dlThemeSelect");
+    if (dlThemeEl && document.activeElement !== dlThemeEl && s.settings.theme_index !== undefined) {
+      dlThemeEl.value = String(s.settings.theme_index);
+    }
+    const dlFontEl = document.getElementById("dlFontSlider");
+    if (dlFontEl && document.activeElement !== dlFontEl && s.settings.font_scale !== undefined) {
+      dlFontEl.value = String(s.settings.font_scale);
+      const fv = document.getElementById("dlFontVal");
+      if (fv) fv.textContent = `${Number(s.settings.font_scale).toFixed(2)}x`;
+    }
+    const dlOffEl = document.getElementById("dlOffsetInput");
+    if (dlOffEl && document.activeElement !== dlOffEl && s.settings.global_sync_offset_ms !== undefined) {
+      dlOffEl.value = String(s.settings.global_sync_offset_ms);
+    }
+
     const totalUnd = s.endpoints.reduce((a, b) => a + b.underruns, 0);
     const activeEps = s.endpoints.filter(e => e.enabled && String(e.state || "").toLowerCase() === "active");
     const maxDelayDiff = activeEps.length > 1
@@ -594,19 +682,40 @@ async function refreshState() {
       pill.textContent = "All systems operational";
     }
 
-    document.getElementById("enginePauseBtn").textContent = s.paused ? "Resume" : "Pause";
-    document.getElementById("masterMuteBtn").textContent = s.master_muted ? "Unmute" : "Mute";
+    const pauseBtn = document.getElementById("enginePauseBtn");
+    pauseBtn.textContent = s.paused ? "Resume" : "Pause";
+    pauseBtn.classList.toggle("is-paused", !!s.paused);
+    const muteBtn = document.getElementById("masterMuteBtn");
+    muteBtn.textContent = s.master_muted ? "Unmute" : "Mute";
+    muteBtn.classList.toggle("is-toggled", !!s.master_muted);
     document.getElementById("sidebarClockStat").textContent = `${s.sample_rate > 0 ? s.sample_rate + " Hz" : "Rate unknown"} · ${totalUnd} underruns`;
 
     document.getElementById("meterL").style.width = `${Math.min(100, s.peak_left * 100)}%`;
     document.getElementById("meterR").style.width = `${Math.min(100, s.peak_right * 100)}%`;
     document.getElementById("transportModeBadge").textContent = s.mode === "loopback" ? "Windows Audio Mirror" : "Studio Player";
+    const followBadge = document.getElementById("npFollowBadge");
+    if (followBadge) {
+      followBadge.textContent = s.mode === "loopback"
+        ? (followVal ? "Following Windows Default" : "Pinned Source")
+        : (s.instrumental_loaded ? "Track Loaded" : "No Track Loaded");
+    }
 
     const modeLb = document.getElementById("modeLoopbackBtn");
     const modeTr = document.getElementById("modeTransportBtn");
     if (modeLb && modeTr) {
       modeLb.className = s.mode === "loopback" ? "btn btn-sm active-mode" : "btn btn-sm btn-ghost";
       modeTr.className = s.mode === "studio_transport" ? "btn btn-sm active-mode" : "btn btn-sm btn-ghost";
+    }
+
+    const pitchEl = document.getElementById("npPitchSlider");
+    if (pitchEl && document.activeElement !== pitchEl && s.pitch_semitones !== undefined) {
+      pitchEl.value = String(s.pitch_semitones);
+      document.getElementById("npPitchVal").textContent = `${s.pitch_semitones} st`;
+    }
+    const speedEl = document.getElementById("npSpeedSlider");
+    if (speedEl && document.activeElement !== speedEl && s.playback_speed !== undefined) {
+      speedEl.value = String(s.playback_speed);
+      document.getElementById("npSpeedVal").textContent = `${Number(s.playback_speed).toFixed(2)}x`;
     }
 
     const playIcon = document.getElementById("npPlayIcon");
@@ -810,10 +919,17 @@ document.getElementById("masterMuteBtn").addEventListener("click", () =>
 document.getElementById("enginePauseBtn").addEventListener("click", () =>
   api("POST", "/api/routing/mode", { paused: !(lastState && lastState.paused) }).catch(handleApiErr));
 
-document.getElementById("npPlayBtn").addEventListener("click", () =>
-  api("POST", "/api/transport/control", { playing: !(lastState && lastState.transport_playing) }).catch(handleApiErr));
-document.getElementById("npPrevBtn").addEventListener("click", () =>
-  api("POST", "/api/transport/control", { seek_ms: 0 }).catch(handleApiErr));
+document.getElementById("npPlayBtn").addEventListener("click", () => {
+  if (lastState && !lastState.instrumental_loaded) {
+    showToast("Import and play a track in Music Library to use Studio Player.", false);
+    return;
+  }
+  api("POST", "/api/transport/control", { playing: !(lastState && lastState.transport_playing) }).catch(handleApiErr);
+});
+document.getElementById("npPrevBtn").addEventListener("click", () => {
+  if (lastState && !lastState.instrumental_loaded) return;
+  api("POST", "/api/transport/control", { seek_ms: 0 }).catch(handleApiErr);
+});
 document.getElementById("npNextBtn").addEventListener("click", () =>
   api("POST", "/api/queue", { action: "next" }).then(r => { showToast(`Playing "${r.title}"`); refreshLibrary(); }).catch(handleApiErr));
 
@@ -1043,13 +1159,30 @@ document.getElementById("exportDiagBtn").addEventListener("click", async () => {
   } catch (e) { showToast(e.message, true); }
 });
 
-document.getElementById("micToggleBtn").addEventListener("click", () =>
-  api("POST", "/api/karaoke/mic", {
-    enabled: !(lastState && lastState.mic_enabled),
+function pushMicParams(forceEnabled = null) {
+  const gain = Number(document.getElementById("micGainSlider").value);
+  const rev = Number(document.getElementById("micReverbSlider").value);
+  const gVal = document.getElementById("micGainVal");
+  const rVal = document.getElementById("micReverbVal");
+  if (gVal) gVal.textContent = `${gain.toFixed(2)}x`;
+  if (rVal) rVal.textContent = `${Math.round(rev * 100)}%`;
+  const enabled = forceEnabled !== null ? forceEnabled : !!(lastState && lastState.mic_enabled);
+  return api("POST", "/api/karaoke/mic", {
+    enabled,
     fx_mode: Number(document.getElementById("micFxSelect").value),
-    gain: Number(document.getElementById("micGainSlider").value),
-    reverb_mix: Number(document.getElementById("micReverbSlider").value)
-  }).catch(e => showToast(e.message, true)));
+    gain,
+    reverb_mix: rev
+  });
+}
+
+document.getElementById("micToggleBtn").addEventListener("click", () =>
+  pushMicParams(!(lastState && lastState.mic_enabled)).then(refreshState).catch(e => showToast(e.message, true)));
+document.getElementById("micFxSelect").addEventListener("change", () =>
+  pushMicParams().catch(e => showToast(e.message, true)));
+document.getElementById("micGainSlider").addEventListener("input", () =>
+  pushMicParams().catch(e => showToast(e.message, true)));
+document.getElementById("micReverbSlider").addEventListener("input", () =>
+  pushMicParams().catch(e => showToast(e.message, true)));
 
 document.getElementById("recStartBtn").addEventListener("click", () =>
   api("POST", "/api/karaoke/record", { action: "start" }).then(r => showToast(`Recording WAV to ${r.path}`)).catch(e => showToast(e.message, true)));

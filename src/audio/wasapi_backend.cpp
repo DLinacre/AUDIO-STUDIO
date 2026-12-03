@@ -725,8 +725,8 @@ struct WasapiBackend::Impl {
 
       REFERENCE_TIME lat_hns = 0;
       cap_client->GetStreamLatency(&lat_hns);
-      engine.update_primary_capture_info(active_id, active_name, fmt,
-                                         static_cast<double>(lat_hns) / 10000.0);
+      const double cap_lat_ms = static_cast<double>(lat_hns) / 10000.0;
+      engine.update_primary_capture_info(active_id, active_name, fmt, cap_lat_ms);
 
       ComPtr<IAudioCaptureClient> capture_client;
       hr = cap_client->GetService(__uuidof(IAudioCaptureClient),
@@ -754,6 +754,9 @@ struct WasapiBackend::Impl {
         continue;
       }
 
+      engine.update_endpoint_runtime(active_id, EndpointState::Active, fmt, cap_lat_ms,
+                                     0, cap_freq, qpc_now_ns(), 0.0, "");
+
       uint64_t last_rx_qpc = qpc_now_ns();
       while (running.load() && engine.mode() == EngineMode::LoopbackMirror &&
              !reset_requested.load() && seen_epoch == epoch.load() &&
@@ -777,7 +780,10 @@ struct WasapiBackend::Impl {
         if (cap_clock && cap_freq > 0) {
           UINT64 pos = 0, qpc_hns = 0;
           if (SUCCEEDED(cap_clock->GetPosition(&pos, &qpc_hns))) {
-            engine.push_primary_clock_sample(pos, cap_freq, hns_qpc_to_ns(qpc_hns));
+            uint64_t qns = hns_qpc_to_ns(qpc_hns);
+            engine.push_primary_clock_sample(pos, cap_freq, qns);
+            engine.update_endpoint_runtime(active_id, EndpointState::Active, fmt, cap_lat_ms,
+                                           pos, cap_freq, qns, 0.0, "");
           }
         }
 
@@ -815,6 +821,10 @@ struct WasapiBackend::Impl {
 
       cap_client->Stop();
       if (keepalive_client) keepalive_client->Stop();
+      if (!active_id.empty()) {
+        engine.update_endpoint_runtime(active_id, EndpointState::Standby, fmt, cap_lat_ms,
+                                       0, cap_freq, qpc_now_ns(), 0.0, "");
+      }
     }
 
     timeEndPeriod(1);

@@ -833,6 +833,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "\"media_follow_mode\":\"" << studio::library::json_escape(settings.media_follow_mode) << "\","
        << "\"font_scale\":" << settings.font_scale << ","
        << "\"theme_index\":" << settings.theme_index << ","
+       << "\"global_sync_offset_ms\":" << settings.global_sync_offset_ms << ","
        << "\"copilot_enabled\":" << (settings.copilot_enabled ? "true" : "false") << ","
        << "\"copilot_backend\":\"" << studio::library::json_escape(settings.copilot_backend) << "\","
        << "\"copilot_endpoint\":\"" << studio::library::json_escape(settings.copilot_endpoint) << "\","
