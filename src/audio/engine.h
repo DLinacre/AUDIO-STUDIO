@@ -120,6 +120,7 @@ struct OutputEndpointDiagnostics {
   uint64_t recovery_events = 0;
   double resampling_ratio = 1.0;
   LatencyBreakdown latency;
+  SpeakerDspConfig dsp;
   std::string bt_profile_label;
   std::string container_id;
   std::string aep_id;
@@ -214,6 +215,8 @@ class AudioEngine {
   uint32_t engine_sample_rate() const;
 
   // Endpoint configuration
+  void set_follow_windows_default(bool follow);
+  bool follow_windows_default() const;
   void set_primary_device(const std::string& id);
   std::string selected_primary_device() const;
   void upsert_endpoint_config(const OutputEndpointConfig& cfg);
@@ -344,6 +347,7 @@ class AudioEngine {
 
   std::atomic<int> mode_atomic_{static_cast<int>(EngineMode::LoopbackMirror)};
   std::atomic<bool> paused_atomic_{false};
+  std::atomic<bool> follow_windows_default_atomic_{true};
   std::atomic<uint32_t> engine_sr_atomic_{48000};
   std::atomic<bool> calibrating_atomic_{false};
   std::atomic<bool> mic_enabled_atomic_{false};

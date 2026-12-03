@@ -284,6 +284,7 @@ bool MusicLibrary::load() {
     if (!raw.empty() && ytl::json_parse(raw, j) && j.is_object()) {
       if (const auto* v = j.find("start_with_windows")) settings_.start_with_windows = v->b;
       if (const auto* v = j.find("close_to_tray")) settings_.close_to_tray = v->b;
+      if (const auto* v = j.find("follow_windows_default")) settings_.follow_windows_default = v->b;
       settings_.primary_device_id = j.get_str("primary_device_id");
       if (const auto* v = j.find("global_bypass_dsp")) settings_.global_bypass_dsp = v->b;
       settings_.clarity_preset = static_cast<int>(j.get_num("clarity_preset", 0));
@@ -298,7 +299,7 @@ bool MusicLibrary::load() {
       if (const auto* v = j.find("dim_paused")) settings_.dim_paused = v->b;
       if (const auto* v = j.find("show_track_line")) settings_.show_track_line = v->b;
       settings_.global_sync_offset_ms = static_cast<int>(j.get_num("global_sync_offset_ms", 0));
-      settings_.ui_theme = j.get_str("ui_theme", "cyberpunk");
+      settings_.ui_theme = j.get_str("ui_theme", "dark");
       settings_.master_volume = static_cast<float>(j.get_num("master_volume", 1.0));
       settings_.mic_gain = static_cast<float>(j.get_num("mic_gain", 1.0));
       settings_.mic_reverb = static_cast<float>(j.get_num("mic_reverb", 0.25));
@@ -415,6 +416,7 @@ bool MusicLibrary::save_settings_locked() {
      << "  \"version\": " << settings_.version << ",\n"
      << "  \"start_with_windows\": " << (settings_.start_with_windows ? "true" : "false") << ",\n"
      << "  \"close_to_tray\": " << (settings_.close_to_tray ? "true" : "false") << ",\n"
+     << "  \"follow_windows_default\": " << (settings_.follow_windows_default ? "true" : "false") << ",\n"
      << "  \"primary_device_id\": \"" << json_escape(settings_.primary_device_id) << "\",\n"
      << "  \"global_bypass_dsp\": " << (settings_.global_bypass_dsp ? "true" : "false") << ",\n"
      << "  \"clarity_preset\": " << settings_.clarity_preset << ",\n"

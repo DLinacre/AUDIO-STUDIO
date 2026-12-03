@@ -670,10 +670,18 @@ void test_updater_manifest_sha256_and_routes(const std::string& tmp_dir) {
   CHECK(upd_get.body.find("\"support_url\":\"https://www.paypal.me/dlinacre16\"") != std::string::npos);
 
   auto upd_set = srv.handle_http_request({"POST", "/api/settings", "", {{"host", host}, {"x-studio-token", srv.token()}},
-                                          R"({"auto_check_updates":false,"auto_install_updates":false})"});
+                                          R"({"auto_check_updates":false,"auto_install_updates":false,"follow_windows_default":false})"});
   CHECK(upd_set.status == 200);
   CHECK(!lib.get_settings().auto_check_updates);
   CHECK(!lib.get_settings().auto_install_updates);
+  CHECK(!lib.get_settings().follow_windows_default);
+  CHECK(!engine.follow_windows_default());
+
+  auto mode_fw = srv.handle_http_request({"POST", "/api/routing/mode", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                          R"({"follow_windows_default":true})"});
+  CHECK(mode_fw.status == 200);
+  CHECK(lib.get_settings().follow_windows_default);
+  CHECK(engine.follow_windows_default());
 
   auto upd_inst = srv.handle_http_request({"POST", "/api/updates/install", "", {{"host", host}, {"x-studio-token", srv.token()}}, ""});
   CHECK(upd_inst.status == 409);

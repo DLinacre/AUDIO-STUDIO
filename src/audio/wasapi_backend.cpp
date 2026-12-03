@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -220,6 +221,13 @@ struct WasapiBackend::Impl {
   std::atomic<uint64_t> epoch{1};
   std::mutex active_mic_mu;
   std::string active_mic_id;
+  std::mutex supervisor_mu;
+  std::condition_variable supervisor_cv;
+
+  void wake_supervisor() {
+    device_list_dirty.store(true);
+    supervisor_cv.notify_all();
+  }
 
   std::thread supervisor_thread;
   std::thread capture_thread;
@@ -255,26 +263,26 @@ struct WasapiBackend::Impl {
     }
 
     HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
-      owner_->device_list_dirty.store(true);
+      owner_->wake_supervisor();
       return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override {
-      owner_->device_list_dirty.store(true);
+      owner_->wake_supervisor();
       return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
-      owner_->device_list_dirty.store(true);
+      owner_->wake_supervisor();
       return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
       if (flow == eRender && role == eMultimedia) {
-        owner_->device_list_dirty.store(true);
         owner_->epoch.fetch_add(1);
+        owner_->wake_supervisor();
       }
       return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override {
-      owner_->device_list_dirty.store(true);
+      owner_->wake_supervisor();
       return S_OK;
     }
 
@@ -298,7 +306,10 @@ struct WasapiBackend::Impl {
   void sync_render_workers() {
     auto configs = engine.get_endpoint_configs();
     EngineMode mode = engine.mode();
-    std::string primary_id = engine.get_diagnostics().primary_device_id;
+    auto diag = engine.get_diagnostics();
+    std::string primary_id = !diag.primary_device_id.empty()
+                                 ? diag.primary_device_id
+                                 : engine.selected_primary_device();
     bool cal_active = engine.is_calibrating();
 
     std::lock_guard<std::mutex> lock(workers_mu);
@@ -416,7 +427,28 @@ struct WasapiBackend::Impl {
         hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                               reinterpret_cast<void**>(client.put()));
         if (SUCCEEDED(hr)) {
-          hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200000, 0, pMixFormat, nullptr);
+          hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 400000, 0, pMixFormat, nullptr);
+        }
+      }
+      if (FAILED(hr)) {
+        // Second fallback: let Windows Audio Engine convert from standard 48 kHz stereo Float32
+        event_driven = false;
+        client.reset();
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                              reinterpret_cast<void**>(client.put()));
+        if (SUCCEEDED(hr)) {
+          WAVEFORMATEX wf{};
+          wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+          wf.nChannels = 2;
+          wf.nSamplesPerSec = 48000;
+          wf.wBitsPerSample = 32;
+          wf.nBlockAlign = 8;
+          wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
+          DWORD ac_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+          hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, ac_flags, 400000, 0, &wf, nullptr);
+          if (SUCCEEDED(hr)) {
+            fmt = parse_waveformat(&wf);
+          }
         }
       }
       CoTaskMemFree(pMixFormat);
@@ -463,9 +495,10 @@ struct WasapiBackend::Impl {
         audio_clock->GetFrequency(&clock_freq);
       }
 
-      // Pre-fill silence so stream starts cleanly without initial glitch
+      // Pre-fill silence leaving ~10 ms headroom so initial GetBuffer never exceeds resampler target depth
       BYTE* prefill = nullptr;
-      UINT32 pre_frames = std::min<UINT32>(buf_frames, fmt.sample_rate / 100);
+      UINT32 chunk_target = std::max<UINT32>(64, fmt.sample_rate / 100);
+      UINT32 pre_frames = (buf_frames > chunk_target) ? (buf_frames - chunk_target) : buf_frames;
       if (pre_frames > 0 && SUCCEEDED(render_client->GetBuffer(pre_frames, &prefill))) {
         render_client->ReleaseBuffer(pre_frames, AUDCLNT_BUFFERFLAGS_SILENT);
       }
@@ -516,19 +549,27 @@ struct WasapiBackend::Impl {
         UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0;
         if (avail == 0) continue;
 
-        uint64_t now = qpc_now_ns();
-        double dt_s = static_cast<double>(now - last_qpc) * 1e-9;
-        last_qpc = now;
+        UINT32 max_chunk = std::max<UINT32>(64, fmt.sample_rate / 100);
+        while (avail > 0) {
+          UINT32 pull_n = std::min(avail, max_chunk);
+          uint64_t now = qpc_now_ns();
+          double dt_s = static_cast<double>(now - last_qpc) * 1e-9;
+          if (dt_s <= 0.0) dt_s = static_cast<double>(pull_n) / std::max(1u, fmt.sample_rate);
+          last_qpc = now;
 
-        BYTE* pOut = nullptr;
-        hr = render_client->GetBuffer(avail, &pOut);
-        if (hr == AUDCLNT_E_DEVICE_INVALIDATED || FAILED(hr)) {
-          engine.record_endpoint_recovery(id);
-          break;
+          BYTE* pOut = nullptr;
+          hr = render_client->GetBuffer(pull_n, &pOut);
+          if (hr == AUDCLNT_E_DEVICE_INVALIDATED || FAILED(hr)) {
+            engine.record_endpoint_recovery(id);
+            avail = 0;
+            break;
+          }
+          bool is_silent = true;
+          engine.pull_endpoint_audio(id, pull_n, dt_s, pOut, fmt, &is_silent, now);
+          render_client->ReleaseBuffer(pull_n, is_silent ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+          avail -= pull_n;
         }
-        bool is_silent = true;
-        engine.pull_endpoint_audio(id, avail, dt_s, pOut, fmt, &is_silent, now);
-        render_client->ReleaseBuffer(avail, is_silent ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED || FAILED(hr)) break;
       }
 
       client->Stop();
@@ -574,8 +615,11 @@ struct WasapiBackend::Impl {
       }
 
       ComPtr<IMMDevice> primary_dev;
+      const bool follow_default = engine.follow_windows_default();
       std::string sel_id = engine.selected_primary_device();
-      if (!sel_id.empty()) {
+      if (follow_default) {
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, primary_dev.put());
+      } else if (!sel_id.empty()) {
         std::wstring wid = utf8_to_wide(sel_id);
         enumerator->GetDevice(wid.c_str(), primary_dev.put());
         if (primary_dev) {
@@ -603,6 +647,11 @@ struct WasapiBackend::Impl {
         CoTaskMemFree(raw_id);
       }
       std::string active_name = get_device_prop_string(primary_dev.ptr, PKEY_Device_FriendlyName);
+      if (follow_default && !active_id.empty() && active_id != sel_id) {
+        engine.set_primary_device(active_id);
+        sel_id = active_id;
+        wake_supervisor();
+      }
 
       ComPtr<IAudioClient> cap_client;
       hr = primary_dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
@@ -622,12 +671,11 @@ struct WasapiBackend::Impl {
       }
       AudioFormat fmt = parse_waveformat(pMix);
 
-      bool use_event = true;
-      hr = cap_client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                  AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                  0, 0, pMix, nullptr);
+      // Always use timer-driven WASAPI Loopback (100 ms buffer). Combining LOOPBACK with
+      // EVENTCALLBACK is unreliable across many Windows audio drivers and stalls when idle.
+      hr = cap_client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                  1000000, 0, pMix, nullptr);
       if (FAILED(hr)) {
-        use_event = false;
         cap_client.reset();
         hr = primary_dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                    reinterpret_cast<void**>(cap_client.put()));
@@ -636,22 +684,43 @@ struct WasapiBackend::Impl {
                                       200000, 0, pMix, nullptr);
         }
       }
+
+      // Attach a silent render keepalive stream on the captured primary endpoint so Windows
+      // keeps the loopback audio engine pumping continuously even when no media app is playing.
+      ComPtr<IAudioClient> keepalive_client;
+      ComPtr<IAudioRenderClient> keepalive_render;
+      UINT32 keepalive_buf_frames = 0;
+      if (SUCCEEDED(hr)) {
+        if (SUCCEEDED(primary_dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                            reinterpret_cast<void**>(keepalive_client.put()))) &&
+            keepalive_client) {
+          if (SUCCEEDED(keepalive_client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0,
+                                                     1000000, 0, pMix, nullptr)) &&
+              SUCCEEDED(keepalive_client->GetBufferSize(&keepalive_buf_frames)) &&
+              SUCCEEDED(keepalive_client->GetService(__uuidof(IAudioRenderClient),
+                                                     reinterpret_cast<void**>(keepalive_render.put()))) &&
+              keepalive_render && keepalive_buf_frames > 0) {
+            BYTE* pSil = nullptr;
+            if (SUCCEEDED(keepalive_render->GetBuffer(keepalive_buf_frames, &pSil))) {
+              keepalive_render->ReleaseBuffer(keepalive_buf_frames, AUDCLNT_BUFFERFLAGS_SILENT);
+            }
+            if (FAILED(keepalive_client->Start())) {
+              keepalive_render.reset();
+              keepalive_client.reset();
+            }
+          } else {
+            keepalive_render.reset();
+            keepalive_client.reset();
+          }
+        }
+      }
       CoTaskMemFree(pMix);
 
       if (FAILED(hr)) {
+        if (keepalive_client) keepalive_client->Stop();
         engine.record_engine_error(format_hresult("Loopback Initialize", hr));
         Sleep(500);
         continue;
-      }
-
-      HANDLE hCapEvent = nullptr;
-      if (use_event) {
-        hCapEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!hCapEvent || FAILED(cap_client->SetEventHandle(hCapEvent))) {
-          if (hCapEvent) CloseHandle(hCapEvent);
-          hCapEvent = nullptr;
-          use_event = false;
-        }
       }
 
       REFERENCE_TIME lat_hns = 0;
@@ -663,7 +732,7 @@ struct WasapiBackend::Impl {
       hr = cap_client->GetService(__uuidof(IAudioCaptureClient),
                                   reinterpret_cast<void**>(capture_client.put()));
       if (FAILED(hr) || !capture_client) {
-        if (hCapEvent) CloseHandle(hCapEvent);
+        if (keepalive_client) keepalive_client->Stop();
         engine.record_engine_error(format_hresult("GetService(IAudioCaptureClient)", hr));
         Sleep(500);
         continue;
@@ -679,19 +748,30 @@ struct WasapiBackend::Impl {
 
       hr = cap_client->Start();
       if (FAILED(hr)) {
-        if (hCapEvent) CloseHandle(hCapEvent);
+        if (keepalive_client) keepalive_client->Stop();
         engine.record_engine_error(format_hresult("Loopback Start", hr));
         Sleep(500);
         continue;
       }
 
+      uint64_t last_rx_qpc = qpc_now_ns();
       while (running.load() && engine.mode() == EngineMode::LoopbackMirror &&
              !reset_requested.load() && seen_epoch == epoch.load() &&
-             sel_id == engine.selected_primary_device()) {
-        if (use_event && hCapEvent) {
-          WaitForSingleObject(hCapEvent, 15);
-        } else {
-          Sleep(2);
+             follow_default == engine.follow_windows_default() &&
+             (follow_default || sel_id == engine.selected_primary_device())) {
+        Sleep(3);
+
+        if (keepalive_client && keepalive_render && keepalive_buf_frames > 0) {
+          UINT32 kpad = 0;
+          if (SUCCEEDED(keepalive_client->GetCurrentPadding(&kpad))) {
+            UINT32 kavail = (keepalive_buf_frames > kpad) ? (keepalive_buf_frames - kpad) : 0;
+            if (kavail >= keepalive_buf_frames / 3) {
+              BYTE* pSil = nullptr;
+              if (SUCCEEDED(keepalive_render->GetBuffer(kavail, &pSil))) {
+                keepalive_render->ReleaseBuffer(kavail, AUDCLNT_BUFFERFLAGS_SILENT);
+              }
+            }
+          }
         }
 
         if (cap_clock && cap_freq > 0) {
@@ -701,6 +781,7 @@ struct WasapiBackend::Impl {
           }
         }
 
+        bool got_packet = false;
         UINT32 packet_len = 0;
         while (SUCCEEDED(capture_client->GetNextPacketSize(&packet_len)) && packet_len > 0) {
           BYTE* pData = nullptr;
@@ -716,11 +797,24 @@ struct WasapiBackend::Impl {
           bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
           engine.push_loopback_audio(pData, num_frames, fmt, silent, hns_qpc_to_ns(qpc_hns));
           capture_client->ReleaseBuffer(num_frames);
+          got_packet = true;
+        }
+
+        uint64_t now_qpc = qpc_now_ns();
+        if (got_packet) {
+          last_rx_qpc = now_qpc;
+        } else if (now_qpc > last_rx_qpc + 25000000ULL && fmt.sample_rate > 0) {
+          // Fallback silence pacing if driver stalls loopback packets when idle
+          uint64_t dt_ns = std::min<uint64_t>(now_qpc - last_rx_qpc, 20000000ULL);
+          size_t sil_frames = std::max<size_t>(
+              1, static_cast<size_t>((dt_ns * fmt.sample_rate) / 1000000000ULL));
+          engine.push_loopback_audio(nullptr, sil_frames, fmt, true, now_qpc);
+          last_rx_qpc = now_qpc;
         }
       }
 
       cap_client->Stop();
-      if (hCapEvent) CloseHandle(hCapEvent);
+      if (keepalive_client) keepalive_client->Stop();
     }
 
     timeEndPeriod(1);
@@ -933,10 +1027,15 @@ struct WasapiBackend::Impl {
       if (d.is_default_render) default_active_id = d.id;
       if (!chosen_primary.empty() && d.id == chosen_primary) chosen_primary_active = true;
     }
-    // Preserve user's explicit primary selection across temporary BT disconnects/sleep;
-    // only fall back to Windows default if user has never chosen a primary endpoint.
+    // When follow_windows_default is active, keep primary synced with Windows' active default
+    // playback device; otherwise preserve user's pinned selection across temporary disconnects.
     std::string effective_primary = chosen_primary;
-    if (chosen_primary.empty() && !default_active_id.empty()) {
+    if (engine.follow_windows_default() && !default_active_id.empty()) {
+      effective_primary = default_active_id;
+      if (effective_primary != chosen_primary) {
+        engine.set_primary_device(effective_primary);
+      }
+    } else if (chosen_primary.empty() && !default_active_id.empty()) {
       effective_primary = default_active_id;
       engine.set_primary_device(effective_primary);
     }
@@ -1024,7 +1123,10 @@ struct WasapiBackend::Impl {
         sync_discovered_devices(devs);
       }
       sync_render_workers();
-      Sleep(250);
+      std::unique_lock<std::mutex> slock(supervisor_mu);
+      supervisor_cv.wait_for(slock, std::chrono::milliseconds(250), [&]() {
+        return !running.load() || device_list_dirty.load();
+      });
     }
 
     if (enumerator && notifier) {
@@ -1201,7 +1303,7 @@ WasapiBackend::~WasapiBackend() {
 
 bool WasapiBackend::start() {
   if (impl_->running.exchange(true)) return true;
-  impl_->bt_discovery.set_on_change([this]() { impl_->device_list_dirty.store(true); });
+  impl_->bt_discovery.set_on_change([this]() { impl_->wake_supervisor(); });
   impl_->bt_discovery.start(impl_->bt_watcher_script_path);
   impl_->supervisor_thread = std::thread([this]() { impl_->run_supervisor(); });
   impl_->capture_thread = std::thread([this]() { impl_->run_capture_loop(); });
@@ -1211,6 +1313,7 @@ bool WasapiBackend::start() {
 
 void WasapiBackend::stop() {
   if (!impl_->running.exchange(false)) return;
+  impl_->supervisor_cv.notify_all();
   if (impl_->supervisor_thread.joinable()) impl_->supervisor_thread.join();
   impl_->stop_all_render_workers();
   if (impl_->capture_thread.joinable()) impl_->capture_thread.join();
@@ -1221,11 +1324,11 @@ void WasapiBackend::stop() {
 void WasapiBackend::notify_power_resume() {
   impl_->reset_requested.store(true);
   impl_->epoch.fetch_add(1);
-  impl_->device_list_dirty.store(true);
+  impl_->wake_supervisor();
 }
 
 void WasapiBackend::refresh_devices_async() {
-  impl_->device_list_dirty.store(true);
+  impl_->wake_supervisor();
 }
 
 std::vector<DeviceDescriptor> WasapiBackend::enumerate_devices() {

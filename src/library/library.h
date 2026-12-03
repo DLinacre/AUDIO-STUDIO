@@ -54,6 +54,7 @@ struct StudioSettings {
   int version = 1;
   bool start_with_windows = false;
   bool close_to_tray = true;
+  bool follow_windows_default = true;
   std::string primary_device_id;
   bool global_bypass_dsp = true;
   int clarity_preset = 0;  // 0=Off by default!
@@ -72,7 +73,7 @@ struct StudioSettings {
   int global_sync_offset_ms = 0;
 
   // Karaoke & UI settings
-  std::string ui_theme = "cyberpunk";
+  std::string ui_theme = "dark";
   float master_volume = 1.0f;
   float mic_gain = 1.0f;
   float mic_reverb = 0.25f;

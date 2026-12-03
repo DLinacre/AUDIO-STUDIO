@@ -295,6 +295,14 @@ uint32_t AudioEngine::engine_sample_rate() const {
   return engine_sr_atomic_.load();
 }
 
+void AudioEngine::set_follow_windows_default(bool follow) {
+  follow_windows_default_atomic_.store(follow);
+}
+
+bool AudioEngine::follow_windows_default() const {
+  return follow_windows_default_atomic_.load();
+}
+
 void AudioEngine::set_primary_device(const std::string& id) {
   std::lock_guard<std::mutex> lock(primary_mu_);
   selected_primary_id_ = id;
@@ -1757,6 +1765,7 @@ EngineDiagnostics AudioEngine::get_diagnostics() const {
     ed.latency.measured_delay_valid = s->cfg.measured_delay_valid;
     ed.latency.measured_relative_delay_ms = s->cfg.measured_relative_delay_ms;
     ed.latency.measured_reference_id = s->cfg.measured_reference_id;
+    ed.dsp = s->cfg.dsp;
     ed.bt_profile_label = s->cfg.bt_profile_label;
     ed.container_id = s->cfg.container_id;
     ed.aep_id = s->cfg.aep_id;

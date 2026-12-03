@@ -6,98 +6,90 @@
   <title>LIN4CRE Audio Studio</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body data-theme="cyberpunk">
+<body data-theme="dark">
   <script>
     window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
   </script>
 
-  <div class="studio-backdrop" aria-hidden="true"></div>
-
   <div class="studio-frame">
-    <!-- TOP HEADER BAR -->
+    <!-- TOP HEADER -->
     <header class="topbar">
       <div class="topbar-brand">
-        <div class="brand-eq-logo" aria-hidden="true">
-          <span></span><span></span><span></span><span></span><span></span>
+        <div class="brand-mark" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
         </div>
         <div>
           <div class="brand-title">LIN4CRE Audio Studio</div>
-          <div class="brand-sub">Play &bull; Sing &bull; Enjoy</div>
+          <div class="brand-sub">Multi-Speaker Sync &amp; Desktop Lyrics</div>
         </div>
       </div>
 
       <div class="health-banner" id="engineHealthBanner">
         <span class="health-dot" id="engineHealthDot"></span>
         <span id="engineStatusPill">Connecting...</span>
-        <span class="health-sep">&bull;</span>
+        <span class="health-sep">&middot;</span>
         <span id="sidebarClockStat" class="mono">48 kHz &middot; 0 underruns</span>
       </div>
 
       <div class="topbar-right">
-        <div class="meter-group" title="Stereo Master Peak">
+        <div class="meter-group" title="Stereo Output Level">
           <span>L</span><div class="meter"><div class="meter-fill" id="meterL"></div></div>
           <span>R</span><div class="meter"><div class="meter-fill" id="meterR"></div></div>
         </div>
-        <label class="vol-box" title="Master Volume">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        <label class="vol-box" title="Master Volume (Studio Player)">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
           <input type="range" id="masterVolSlider" min="0" max="1.5" step="0.01" value="1" />
         </label>
-        <button class="btn btn-ghost btn-sm" id="masterMuteBtn">Mute</button>
-        <button class="btn btn-primary btn-sm" id="enginePauseBtn">Pause Engine</button>
+        <button class="btn btn-ghost btn-sm" id="masterMuteBtn" type="button">Mute</button>
+        <button class="btn btn-ghost btn-sm" id="enginePauseBtn" type="button">Pause</button>
         <button class="btn btn-update btn-sm hidden" id="headerUpdateBtn" type="button">Update Available</button>
-        <a class="btn btn-support btn-sm" id="headerSupportLink" href="https://www.paypal.me/dlinacre16" target="_blank" rel="noopener" title="Free forever · paypal.me/dlinacre16">&#9829; Show Support</a>
-        <div class="clock-box">
-          <div class="clock-time mono" id="liveClockTime">--:--:--</div>
-          <div class="clock-date" id="liveClockDate">---</div>
-        </div>
+        <a class="btn btn-support btn-sm" id="headerSupportLink" href="https://www.paypal.me/dlinacre16" target="_blank" rel="noopener" title="Free forever · paypal.me/dlinacre16">&#9829; Support</a>
       </div>
     </header>
 
     <div class="app-shell">
-      <!-- LEFT NAVIGATION RAIL -->
+      <!-- LEFT NAVIGATION -->
       <aside class="sidebar">
         <nav class="nav-list" id="navList">
-          <button class="nav-btn active" data-tab="now-playing">
-            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+          <div class="nav-section">Playback</div>
+          <button class="nav-btn active" data-tab="now-playing" type="button">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
             <span>Now Playing</span>
           </button>
-          <button class="nav-btn" data-tab="routing">
+          <button class="nav-btn" data-tab="routing" type="button">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="2" width="16" height="20" rx="2"/><circle cx="12" cy="14" r="4"/><line x1="12" y1="6" x2="12.01" y2="6"/></svg>
-            <span>Audio Routing</span>
+            <span>Speakers &amp; Sync</span>
             <span class="nav-count" id="navBtCount">0 BT</span>
           </button>
-          <button class="nav-btn" data-tab="desktop-lyrics">
+          <button class="nav-btn" data-tab="desktop-lyrics" type="button">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
             <span>Desktop Lyrics</span>
           </button>
-          <button class="nav-btn" data-tab="karaoke">
+
+          <div class="nav-section">Studio</div>
+          <button class="nav-btn" data-tab="karaoke" type="button">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
-            <span>Karaoke Studio</span>
+            <span>Karaoke &amp; Mic</span>
           </button>
-          <button class="nav-btn" data-tab="library">
+          <button class="nav-btn" data-tab="library" type="button">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
             <span>Music Library</span>
           </button>
-          <button class="nav-btn" data-tab="copilot">
-            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="8" width="18" height="11" rx="3"/><path d="M12 2v6"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/></svg>
-            <span>Audio Copilot</span>
+
+          <div class="nav-section">System</div>
+          <button class="nav-btn" data-tab="copilot" type="button">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <span>Troubleshoot</span>
           </button>
-          <button class="nav-btn" data-tab="diagnostics">
-            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 15l4-4 4 3 5-7"/></svg>
-            <span>Diagnostics</span>
+          <button class="nav-btn" data-tab="diagnostics" type="button">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>Settings &amp; Info</span>
           </button>
         </nav>
 
         <div class="sidebar-footer">
-          <div class="sidebar-brand-mark">
-            <div class="brand-eq-logo large" aria-hidden="true">
-              <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
-            </div>
-            <div class="brand-title">LIN4CRE</div>
-            <div class="brand-sub">Audio Studio</div>
-            <div class="brand-sub mono" id="sidebarVersionTag" style="margin-top:2px;">v1.0.0-dev</div>
-          </div>
-          <canvas id="sidebarSpectrumCanvas" width="200" height="72" aria-label="Live audio spectrum"></canvas>
+          <canvas id="sidebarSpectrumCanvas" width="180" height="48" aria-label="Live audio spectrum"></canvas>
+          <div class="sidebar-ver mono" id="sidebarVersionTag">v1.0.0-dev</div>
         </div>
       </aside>
 
@@ -106,39 +98,37 @@
         <div class="page-subbar">
           <div>
             <h1 id="pageTitle">Now Playing</h1>
-            <div class="subtitle" id="pageSub">Single authoritative transport clock, Bluetooth sync &amp; live lyrics</div>
+            <div class="subtitle" id="pageSub">Live Windows audio playback, synchronized speakers &amp; lyrics</div>
           </div>
           <div id="toastBanner" class="toast hidden"></div>
         </div>
 
-        <!-- 1. NOW PLAYING COCKPIT -->
+        <!-- 1. NOW PLAYING -->
         <section class="tab-panel active" id="tab-now-playing">
           <div class="cockpit-grid">
-            <!-- CENTER COLUMN -->
             <div class="cockpit-main">
-              <!-- HERO TRANSPORT CARD -->
+              <!-- TRANSPORT CARD -->
               <div class="card hero-transport">
                 <div class="hero-top">
-                  <div class="album-art-frame">
-                    <img src="/city-rain.jpg" alt="Studio Backdrop" />
-                    <div class="album-art-glow"></div>
+                  <div class="track-icon" aria-hidden="true">
+                    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
                   </div>
                   <div class="hero-meta">
                     <div class="hero-badges">
-                      <span class="badge badge-glow" id="transportModeBadge">Loopback Mirror</span>
+                      <span class="badge badge-accent" id="transportModeBadge">Windows Audio Mirror</span>
                       <span class="badge" id="npFollowBadge">Auto Source</span>
                     </div>
                     <div class="track-name" id="npTitle">System Audio / Ready</div>
-                    <div class="track-artist" id="npArtist">Play any Windows media app or load a local track from Music Library</div>
+                    <div class="track-artist" id="npArtist">Play any Windows media app or load a track from Music Library</div>
                   </div>
                   <div class="hero-controls">
-                    <button class="btn-circle" id="npPrevBtn" title="Previous / Restart">
+                    <button class="btn-circle" id="npPrevBtn" type="button" title="Restart / Previous">
                       <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
                     </button>
-                    <button class="btn-circle btn-play-hero" id="npPlayBtn" title="Play / Pause Studio Transport">
+                    <button class="btn-circle btn-play-hero" id="npPlayBtn" type="button" title="Play / Pause Studio Player">
                       <svg class="ico" id="npPlayIcon" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
                     </button>
-                    <button class="btn-circle" id="npNextBtn" title="Play Next in Queue">
+                    <button class="btn-circle" id="npNextBtn" type="button" title="Next in Queue">
                       <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
                     </button>
                   </div>
@@ -147,55 +137,54 @@
                 <div class="hero-progress-row">
                   <input type="range" id="npSeekSlider" min="0" max="1000" value="0" />
                   <span class="mono" id="npTimeLabel">0:00 / 0:00</span>
-                  <canvas id="spectrumCanvas" class="mini-spectrum" width="280" height="44"></canvas>
+                  <canvas id="spectrumCanvas" class="mini-spectrum" width="200" height="30"></canvas>
                 </div>
               </div>
 
-              <!-- CINEMATIC LYRICS STAGE -->
-              <div class="card lyrics-hero-card">
-                <div class="lyrics-stage-bg" style="background-image: url('/mountain-night.jpg');"></div>
-                <div class="lyrics-stage-scrim"></div>
-                <div class="lyrics-stage-content">
-                  <div class="card-head">
-                    <div class="btn-row">
-                      <h2>Synchronized Lyrics Stage</h2>
-                      <span class="badge" id="npLyricsBadge">Idle</span>
-                    </div>
-                    <div class="btn-row">
-                      <button class="btn btn-ghost btn-sm" id="npOffMinusBtn" title="Shift lyrics 100ms earlier">-100ms</button>
-                      <span class="mono badge" id="npOffsetBadge">0 ms</span>
-                      <button class="btn btn-ghost btn-sm" id="npOffPlusBtn" title="Shift lyrics 100ms later">+100ms</button>
-                    </div>
+              <!-- CLEAN LYRICS STAGE -->
+              <div class="card lyrics-card">
+                <div class="card-head">
+                  <div class="btn-row">
+                    <h2>Live Lyrics</h2>
+                    <span class="badge" id="npLyricsBadge">Idle</span>
                   </div>
-                  <div class="lyrics-stage cinematic" id="npLyricsStage">
-                    <div class="lyric-muted">Play media or search LRCLIB in Desktop Lyrics to view timed lines.</div>
+                  <div class="btn-row">
+                    <button class="btn btn-ghost btn-sm" id="npOffMinusBtn" type="button" title="Shift lyrics 100 ms earlier">-100 ms</button>
+                    <span class="mono badge" id="npOffsetBadge">0 ms</span>
+                    <button class="btn btn-ghost btn-sm" id="npOffPlusBtn" type="button" title="Shift lyrics 100 ms later">+100 ms</button>
                   </div>
+                </div>
+                <div class="lyrics-stage" id="npLyricsStage">
+                  <div class="lyric-muted">Play music on Windows or search LRCLIB in Desktop Lyrics to display timed lines.</div>
                 </div>
               </div>
 
-              <!-- VOCAL MODE & TUNING DECK -->
+              <!-- VOCAL & TUNING CONTROLS -->
               <div class="card vocal-deck">
+                <div class="card-head">
+                  <h2>Studio Player &amp; Vocal Controls</h2>
+                  <button class="btn btn-ghost btn-sm" id="openKaraokeQuickBtn" type="button">Mic &amp; FX Studio</button>
+                </div>
                 <div class="vocal-mode-pills">
-                  <button class="pill-btn active" data-vocal-preset="0">Original</button>
-                  <button class="pill-btn" data-vocal-preset="0.5">Guide Vocals (50%)</button>
-                  <button class="pill-btn" data-vocal-preset="1.0">Instrumental / Karaoke</button>
-                  <button class="pill-btn" id="openKaraokeQuickBtn">Mic &amp; FX Studio</button>
+                  <button class="pill-btn active" data-vocal-preset="0" type="button">Original</button>
+                  <button class="pill-btn" data-vocal-preset="0.5" type="button">Guide Vocals (50%)</button>
+                  <button class="pill-btn" data-vocal-preset="1.0" type="button">Instrumental</button>
                 </div>
                 <div class="tuning-grid">
                   <div class="tuning-tile">
-                    <div class="tuning-head"><span>Pitch Shift</span><span class="mono" id="npPitchVal">0 st</span></div>
+                    <div class="tuning-head"><span>Pitch</span><span class="mono" id="npPitchVal">0 st</span></div>
                     <input type="range" id="npPitchSlider" min="-6" max="6" step="1" value="0" />
                   </div>
                   <div class="tuning-tile">
-                    <div class="tuning-head"><span>Playback Speed</span><span class="mono" id="npSpeedVal">1.00x</span></div>
+                    <div class="tuning-head"><span>Speed</span><span class="mono" id="npSpeedVal">1.00x</span></div>
                     <input type="range" id="npSpeedSlider" min="0.75" max="1.25" step="0.01" value="1.0" />
                   </div>
                   <div class="tuning-tile">
-                    <div class="tuning-head"><span>Vocal Balance</span><span class="mono" id="npVocalVal">Original</span></div>
+                    <div class="tuning-head"><span>Vocal Mix</span><span class="mono" id="npVocalVal">Original</span></div>
                     <input type="range" id="npVocalSlider" min="0" max="1" step="0.05" value="0" />
                   </div>
-                  <div class="tuning-tile pitch-live-tile">
-                    <div class="tuning-head"><span>Live Mic Pitch</span><span class="badge" id="npMicStateBadge">Mic Off</span></div>
+                  <div class="tuning-tile">
+                    <div class="tuning-head"><span>Mic Pitch</span><span class="badge" id="npMicStateBadge">Mic Off</span></div>
                     <div class="pitch-inline">
                       <strong id="npMicNote">--</strong>
                       <span class="mono" id="npMicHz">0.0 Hz</span>
@@ -203,137 +192,127 @@
                   </div>
                 </div>
               </div>
-
-              <!-- BOTTOM DUAL OVERVIEW: MINI LIBRARY & DESKTOP LYRICS PREVIEW -->
-              <div class="overview-bottom-grid">
-                <div class="card">
-                  <div class="card-head">
-                    <h2>Quick Library &amp; Queue</h2>
-                    <button class="btn btn-ghost btn-sm" data-jump-tab="library">Manage All</button>
-                  </div>
-                  <div id="quickLibraryList" class="stack compact-stack">
-                    <div class="hint">No local tracks imported yet.</div>
-                  </div>
-                </div>
-
-                <div class="card desktop-preview-card">
-                  <div class="card-head">
-                    <h2>Desktop Lyrics</h2>
-                    <span class="badge" id="overviewDesktopBadge">Checking...</span>
-                  </div>
-                  <div class="desktop-mini-monitor" style="background-image: url('/forest-mist.jpg');">
-                    <div class="desktop-mini-scrim"></div>
-                    <div class="desktop-mini-text" id="desktopMiniPreviewText">Waiting for active lyrics...</div>
-                  </div>
-                  <div class="btn-row" style="margin-top:10px; justify-content:space-between;">
-                    <span class="hint" id="overviewDesktopDetail" style="margin:0;">Wallpaper overlay status</span>
-                    <button class="btn btn-ghost btn-sm" data-jump-tab="desktop-lyrics">Configure</button>
-                  </div>
-                </div>
-              </div>
             </div>
 
-            <!-- RIGHT QUICK-GLANCE RAIL -->
+            <!-- RIGHT PANEL: SPEAKERS & QUICK STATUS -->
             <aside class="cockpit-rail">
-              <!-- AUDIO ROUTING & BLUETOOTH DISCOVERY -->
               <div class="card rail-card">
                 <div class="card-head">
-                  <h2>Audio &amp; Bluetooth</h2>
+                  <h2>Speakers</h2>
                   <span class="badge badge-ok" id="railSyncBadge">Ready</span>
+                </div>
+                <div class="rail-source-row">
+                  <div class="hint" id="railSourceSummary" style="margin:0;">Source: Detecting Windows default...</div>
+                  <label class="switch-row" title="Automatically capture whichever speaker Windows is currently playing to">
+                    <input type="checkbox" class="switch" id="railFollowDefaultChk" checked />
+                    <span>Follow Windows</span>
+                  </label>
                 </div>
                 <div id="railDevicesList" class="rail-device-list">
                   <div class="hint">Scanning audio devices...</div>
                 </div>
-                <div class="rail-sync-meta mono" id="railDriftSummary">Max Drift: 0.0 ms &middot; Natural Flat Bypass</div>
+                <div class="rail-sync-meta mono" id="railDriftSummary">Waiting for active audio endpoints</div>
                 <div class="btn-row" style="margin-top:10px;">
-                  <button class="btn btn-primary btn-sm" id="railScanBtBtn">Scan Bluetooth</button>
-                  <button class="btn btn-ghost btn-sm" id="railTestChimeBtn">Test Chime</button>
-                  <button class="btn btn-ghost btn-sm" data-jump-tab="routing">Routing</button>
+                  <button class="btn btn-primary btn-sm" id="railScanBtBtn" type="button">Scan</button>
+                  <button class="btn btn-ghost btn-sm" id="railTestChimeBtn" type="button">Test Chime</button>
+                  <button class="btn btn-ghost btn-sm" data-jump-tab="routing" type="button">All Settings</button>
                 </div>
               </div>
 
-              <!-- QUICK AUDIO COPILOT -->
               <div class="card rail-card">
                 <div class="card-head">
-                  <h2>Audio Copilot</h2>
-                  <span class="badge" id="railCopilotBadge">Ready</span>
+                  <h2>Desktop Wallpaper Lyrics</h2>
+                  <span class="badge" id="overviewDesktopBadge">Checking...</span>
                 </div>
-                <div class="copilot-quick-chips">
-                  <button class="chip-btn rail-copilot-q" data-q="Why is my Bluetooth speaker behind the main speaker?">Bluetooth behind?</button>
-                  <button class="chip-btn rail-copilot-q" data-q="Why have I lost audio?">Lost audio?</button>
-                  <button class="chip-btn rail-copilot-q" data-q="Why does this sound distorted?">Sound distorted?</button>
+                <div class="desktop-mini-box">
+                  <div class="desktop-mini-text" id="desktopMiniPreviewText">Waiting for active lyrics...</div>
                 </div>
-                <div class="rail-copilot-reply" id="railCopilotReply">
-                  Ask a quick question or run a live diagnostic check.
-                </div>
-                <div class="btn-row" style="margin-top:8px;">
-                  <input type="text" id="railCopilotInput" placeholder="Ask Audio Copilot..." style="flex:1; min-width:0;" />
-                  <button class="btn btn-primary btn-sm" id="railCopilotSendBtn">Ask</button>
+                <div class="btn-row" style="margin-top:10px; justify-content:space-between;">
+                  <span class="hint" id="overviewDesktopDetail" style="margin:0;">Wallpaper overlay status</span>
+                  <button class="btn btn-ghost btn-sm" data-jump-tab="desktop-lyrics" type="button">Configure</button>
                 </div>
               </div>
 
-              <!-- LIVE DIAGNOSTICS SUMMARY -->
               <div class="card rail-card">
                 <div class="card-head">
-                  <h2>Diagnostics</h2>
+                  <h2>Audio Health</h2>
                   <span class="badge" id="railDiagBadge">Checking</span>
                 </div>
                 <div class="diag-kv-list">
                   <div class="diag-kv"><span>Sample Rate</span><strong class="mono" id="railDiagSr">48000 Hz</strong></div>
                   <div class="diag-kv"><span>Active Speakers</span><strong class="mono" id="railDiagEndpoints">0 / 0</strong></div>
                   <div class="diag-kv"><span>Bluetooth Found</span><strong class="mono" id="railDiagBtCount">0</strong></div>
-                  <div class="diag-kv"><span>Total Underruns</span><strong class="mono" id="railDiagUnderruns">0</strong></div>
-                  <div class="diag-kv"><span>Sync Status</span><strong class="mono" id="railDiagSync">Idle</strong></div>
+                  <div class="diag-kv"><span>Underruns</span><strong class="mono" id="railDiagUnderruns">0</strong></div>
+                  <div class="diag-kv"><span>Sync State</span><strong class="mono" id="railDiagSync">Idle</strong></div>
                 </div>
-                <button class="btn btn-ghost btn-sm" style="width:100%; margin-top:10px;" data-jump-tab="diagnostics">Open Full Diagnostics</button>
+                <button class="btn btn-ghost btn-sm" style="width:100%; margin-top:10px;" data-jump-tab="diagnostics" type="button">Diagnostics &amp; Updates</button>
               </div>
             </aside>
           </div>
         </section>
 
-        <!-- 2. AUDIO ROUTING & BLUETOOTH DISCOVERY -->
+        <!-- 2. SPEAKERS & SYNC -->
         <section class="tab-panel" id="tab-routing">
-          <div class="card" style="margin-bottom:16px;">
+          <div class="card" style="margin-bottom:14px;">
             <div class="card-head">
               <div>
-                <h2>Engine Mode, Bluetooth Auto-Discovery &amp; Calibration</h2>
+                <h2>Multi-Speaker Output &amp; Sync</h2>
                 <div class="hint" style="margin-top:4px;">
-                  Automatically scans connected &amp; paired Windows Bluetooth speakers, headphones, and wired audio outputs.
+                  Windows Audio Mirror captures your Windows playback speaker and plays it in sync on every enabled speaker below.
                 </div>
               </div>
               <div class="btn-row">
-                <button class="btn btn-primary" id="scanDevicesBtn">Scan Bluetooth &amp; Audio Devices</button>
-                <button class="btn btn-ghost" id="modeLoopbackBtn">System Loopback Mirror</button>
-                <button class="btn btn-ghost" id="modeTransportBtn">Studio Transport</button>
-                <button class="btn btn-ghost" id="syncToneBtn">Play Sync Test Chime</button>
+                <button class="btn btn-primary btn-sm" id="scanDevicesBtn" type="button">Scan Devices</button>
+                <button class="btn btn-ghost btn-sm" id="syncToneBtn" type="button">Test Chime</button>
               </div>
             </div>
-            <div id="discoveredBtBanner" class="bt-discovery-strip">
-              Scanning connected Bluetooth &amp; system audio endpoints...
+
+            <div class="routing-mode-bar">
+              <div class="btn-row">
+                <button class="btn btn-sm active-mode" id="modeLoopbackBtn" type="button">Windows Audio Mirror</button>
+                <button class="btn btn-sm btn-ghost" id="modeTransportBtn" type="button">Studio Player</button>
+              </div>
+              <label class="switch-row">
+                <input type="checkbox" class="switch" id="followDefaultChk" checked />
+                <span>Follow Windows Default Output automatically</span>
+              </label>
             </div>
-            <div class="bt-discovery-strip" style="margin-top:10px; display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end;">
-              <label style="min-width:170px;">Reference Speaker
+
+            <div id="discoveredBtBanner" class="bt-discovery-strip">
+              Checking connected Bluetooth &amp; audio devices...
+            </div>
+          </div>
+
+          <div id="endpointsContainer" class="stack" style="margin-bottom:14px;"></div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Acoustic Delay Calibration (Optional)</h2>
+                <div class="hint" style="margin-top:4px;">
+                  Uses a microphone near both speakers to measure Bluetooth or speaker latency and apply a delay offset.
+                </div>
+              </div>
+            </div>
+            <div class="cal-grid">
+              <label>Reference Speaker
                 <select id="calRefSelect"></select>
               </label>
-              <label style="min-width:170px;">Target Speaker
+              <label>Target Speaker
                 <select id="calTargetSelect"></select>
               </label>
-              <label style="min-width:170px;">Microphone Input
+              <label>Microphone
                 <select id="calMicSelect"></select>
               </label>
-              <button class="btn btn-primary btn-sm" id="calibrateBtn">Measure Relative Delay</button>
-              <button class="btn btn-ghost btn-sm" id="calCancelBtn">Cancel</button>
-              <button class="btn btn-ghost btn-sm" id="calApplyBtn" disabled>Apply Measured Offset</button>
-              <button class="btn btn-ghost btn-sm" id="calUndoBtn" disabled>Undo Offset</button>
-              <span class="mono" id="calStatusText" style="flex:1 1 240px;">Calibration: idle (requires active microphone near both speakers)</span>
             </div>
-            <p class="hint" style="margin-top:10px;">
-              Default DSP is <strong>Natural Flat Bypass (100% unity gain, Stereo L+R, Hearing Clarity OFF, Mono Blend OFF)</strong>.
-              Hardware clock drift is continuously tracked via ASRC resampling across mixed sample rates.
-              Note: <em>System Loopback Mirror</em> captures the OS mix (cannot retroactively delay the OS primary path); use <em>Studio Transport</em> for single-clock multi-speaker delay alignment. Bluetooth stack latencies are unknown unless measured acoustically via <em>Measure Relative Delay</em> or entered manually.
-            </p>
+            <div class="btn-row" style="margin-top:12px;">
+              <button class="btn btn-primary btn-sm" id="calibrateBtn" type="button">Measure Delay</button>
+              <button class="btn btn-ghost btn-sm" id="calApplyBtn" type="button" disabled>Apply Offset</button>
+              <button class="btn btn-ghost btn-sm" id="calUndoBtn" type="button" disabled>Undo</button>
+              <button class="btn btn-ghost btn-sm" id="calCancelBtn" type="button">Cancel</button>
+              <span class="mono hint" id="calStatusText" style="margin-left:auto;">Idle</span>
+            </div>
           </div>
-          <div id="endpointsContainer" class="stack"></div>
         </section>
 
         <!-- 3. DESKTOP LYRICS -->
@@ -341,10 +320,10 @@
           <div class="grid-2">
             <div class="card">
               <div class="card-head">
-                <h2>Windows Desktop Wallpaper Overlay</h2>
+                <h2>Wallpaper Overlay (WorkerW)</h2>
                 <span class="badge" id="desktopAttachBadge">Checking...</span>
               </div>
-              <p class="hint" id="desktopAttachDetail">Truthful diagnostic status of Progman / WorkerW attachment.</p>
+              <p class="hint" id="desktopAttachDetail">Status of Windows desktop wallpaper attachment.</p>
               <div class="form-grid">
                 <label>Overlay Mode
                   <select id="dlModeSelect">
@@ -354,19 +333,19 @@
                 </label>
                 <label>Media Source
                   <select id="dlFollowSelect">
-                    <option value="auto">Auto (Studio Transport + System SMTC)</option>
+                    <option value="auto">Auto (Studio Player + Windows Media)</option>
                     <option value="system_smtc">Windows System Media (SMTC) Only</option>
-                    <option value="studio_player">Studio Transport Only</option>
+                    <option value="studio_player">Studio Player Only</option>
                   </select>
                 </label>
-                <label>Theme
+                <label>Text Theme
                   <select id="dlThemeSelect">
                     <option value="0">Warm White</option>
                     <option value="1">Cool Ice</option>
                     <option value="2">Sunset Gold</option>
                   </select>
                 </label>
-                <label>Font Scale <span class="mono" id="dlFontVal">1.0x</span>
+                <label>Font Scale <span class="mono" id="dlFontVal">1.00x</span>
                   <input type="range" id="dlFontSlider" min="0.7" max="1.8" step="0.05" value="1.0" />
                 </label>
                 <label>Global Sync Offset (ms)
@@ -374,48 +353,48 @@
                 </label>
               </div>
               <div class="btn-row" style="margin-top:14px;">
-                <button class="btn btn-primary" id="dlApplyBtn">Apply Desktop Settings</button>
-                <button class="btn btn-ghost" id="dlRetryBtn">Retry Wallpaper Attach</button>
+                <button class="btn btn-primary" id="dlApplyBtn" type="button">Save Settings</button>
+                <button class="btn btn-ghost" id="dlRetryBtn" type="button">Reattach Wallpaper</button>
               </div>
             </div>
 
             <div class="card">
               <div class="card-head">
-                <h2>LRCLIB Lookup &amp; Manual LRC</h2>
+                <h2>Lyrics Search &amp; Manual LRC</h2>
               </div>
               <div class="form-grid">
                 <label>Song Title <input type="text" id="lrcSearchTitle" placeholder="e.g. Bohemian Rhapsody" /></label>
                 <label>Artist <input type="text" id="lrcSearchArtist" placeholder="e.g. Queen" /></label>
               </div>
               <div class="btn-row" style="margin-top:10px;">
-                <button class="btn btn-primary" id="lrcLookupBtn">Search LRCLIB</button>
-                <button class="btn btn-ghost" id="lrcSaveActiveBtn">Attach Result to Active Track</button>
+                <button class="btn btn-primary" id="lrcLookupBtn" type="button">Search LRCLIB</button>
+                <button class="btn btn-ghost" id="lrcSaveActiveBtn" type="button">Attach to Active Track</button>
               </div>
-              <div class="lyrics-stage" id="lrcLookupResult" style="margin-top:12px; min-height:140px;">
-                <div class="lyric-muted">LRCLIB lookup results will appear here (uses polite rate limiting and strict artist/title/duration matching).</div>
+              <div class="lyrics-stage compact" id="lrcLookupResult" style="margin-top:12px;">
+                <div class="lyric-muted">Search results from LRCLIB will appear here.</div>
               </div>
               <div style="margin-top:12px;">
-                <label style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;">
-                  Custom LRC / Plain Lyrics (paste and save to active track)
-                  <textarea id="customLrcInput" rows="4"></textarea>
+                <label class="field-lbl">
+                  Custom LRC or Plain Lyrics
+                  <textarea id="customLrcInput" rows="4" placeholder="[00:12.00] First line..."></textarea>
                 </label>
-                <button class="btn btn-ghost" id="saveCustomLrcBtn" style="margin-top:6px;">Save Custom Lyrics to Active Track</button>
+                <button class="btn btn-ghost btn-sm" id="saveCustomLrcBtn" type="button" style="margin-top:8px;">Save Custom Lyrics</button>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- 4. KARAOKE STUDIO -->
+        <!-- 4. KARAOKE & MIC -->
         <section class="tab-panel" id="tab-karaoke">
           <div class="grid-2">
             <div class="card">
               <div class="card-head">
-                <h2>Microphone &amp; Live Pitch</h2>
-                <button class="btn btn-primary" id="micToggleBtn">Enable Mic</button>
+                <h2>Microphone &amp; Pitch</h2>
+                <button class="btn btn-primary btn-sm" id="micToggleBtn" type="button">Enable Mic</button>
               </div>
               <div class="pitch-box">
                 <div class="pitch-note" id="micNoteDisplay">--</div>
-                <div class="mono" id="micHzDisplay">0.0 Hz &middot; Peak 0.00</div>
+                <div class="mono hint" id="micHzDisplay">0.0 Hz &middot; Peak 0.00</div>
               </div>
               <div class="form-grid">
                 <label>Mic FX Preset
@@ -432,23 +411,22 @@
                 <label>Reverb Mix <input type="range" id="micReverbSlider" min="0" max="0.85" step="0.05" value="0.25" /></label>
               </div>
               <div class="btn-row" style="margin-top:14px;">
-                <button class="btn btn-primary" id="recStartBtn">Start WAV Recording</button>
-                <button class="btn btn-ghost" id="recStopBtn">Stop Recording</button>
+                <button class="btn btn-primary btn-sm" id="recStartBtn" type="button">Start WAV Recording</button>
+                <button class="btn btn-ghost btn-sm" id="recStopBtn" type="button">Stop Recording</button>
               </div>
               <div class="hint hidden" id="recordingDropWarning" style="color:var(--err); margin-top:8px;"></div>
             </div>
 
             <div class="card">
               <div class="card-head">
-                <h2>Vocal Reduction &amp; Local Whisper</h2>
+                <h2>Vocal Reduction &amp; Whisper</h2>
               </div>
               <p class="hint">
-                Audio Studio's built-in karaoke processor performs <strong>Centre-Vocal Reduction (Linkwitz-Riley 150 Hz crossover + Mid-Side suppression + RMS compensation)</strong>.
-                It preserves bass punch and never silently copies original audio if processing fails. It is honestly labeled as centre-vocal reduction, not AI stem separation.
+                Built-in karaoke processing uses <strong>Centre-Vocal Reduction</strong> (Linkwitz-Riley 150 Hz crossover + Mid-Side suppression) to preserve bass while reducing centered vocals.
               </p>
-              <p class="hint">Import a local WAV/MP3/FLAC file in <strong>Music Library</strong> and click <em>Create Instrumental</em> to generate a synchronized instrumental stem.</p>
-              <hr style="border-color:rgba(255,255,255,0.08); margin:12px 0;" />
-              <h3 style="margin:0 0 6px 0; font-size:0.95rem;">Local Offline Whisper Transcription (Optional)</h3>
+              <p class="hint">Import a local WAV/MP3/FLAC file in <strong>Music Library</strong> and click <em>Create Instrumental</em>.</p>
+              <hr class="sep" />
+              <div class="subhead">Offline Whisper Transcription (Optional)</div>
               <div class="hint" id="whisperStatusText">Checking local whisper.cpp configuration...</div>
               <div class="form-grid" style="margin-top:8px;">
                 <label>whisper-cli.exe Path
@@ -459,112 +437,107 @@
                 </label>
               </div>
               <div class="btn-row" style="margin-top:10px;">
-                <button class="btn btn-ghost btn-sm" id="whisperSaveBtn">Save Whisper Paths</button>
-                <button class="btn btn-primary btn-sm" id="whisperTranscribeBtn">Transcribe Active Track (Unverified Draft)</button>
+                <button class="btn btn-ghost btn-sm" id="whisperSaveBtn" type="button">Save Paths</button>
+                <button class="btn btn-primary btn-sm" id="whisperTranscribeBtn" type="button">Transcribe Active Track</button>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- 5. LIBRARY & QUEUE -->
+        <!-- 5. MUSIC LIBRARY -->
         <section class="tab-panel" id="tab-library">
           <div class="grid-2">
             <div class="card">
               <div class="card-head">
-                <h2>Import Local Audio File</h2>
+                <h2>Local Music Library</h2>
               </div>
               <div class="form-grid">
-                <label>Local File Path (.wav, .mp3, .flac)
+                <label>Audio File Path (.wav, .mp3, .flac)
                   <input type="text" id="importPathInput" placeholder="C:\Music\song.mp3" />
                 </label>
                 <label>Title (optional)
-                  <input type="text" id="importTitleInput" placeholder="Auto-detected from filename" />
+                  <input type="text" id="importTitleInput" placeholder="Auto-detected" />
                 </label>
                 <label>Artist (optional)
                   <input type="text" id="importArtistInput" placeholder="Artist name" />
                 </label>
               </div>
               <div class="btn-row" style="margin-top:10px;">
-                <button class="btn btn-primary" id="importBtn">Import to Library</button>
+                <button class="btn btn-primary btn-sm" id="importBtn" type="button">Import Track</button>
+                <input type="search" id="libSearchInput" placeholder="Filter library..." style="flex:1; min-width:160px;" />
               </div>
-
-              <div class="card-head" style="margin-top:18px;">
-                <h2>Saved Music Library</h2>
-                <input type="search" id="libSearchInput" placeholder="Filter library..." />
-              </div>
-              <div id="libraryList" class="stack"></div>
+              <div id="libraryList" class="stack" style="margin-top:12px;"></div>
             </div>
 
             <div class="card">
               <div class="card-head">
                 <h2>Party Queue</h2>
                 <div class="btn-row">
-                  <button class="btn btn-primary" id="queueNextBtn">Play Next</button>
-                  <button class="btn btn-ghost" id="queueClearBtn">Clear</button>
+                  <button class="btn btn-primary btn-sm" id="queueNextBtn" type="button">Play Next</button>
+                  <button class="btn btn-ghost btn-sm" id="queueClearBtn" type="button">Clear</button>
                 </div>
               </div>
               <div id="queueList" class="stack"></div>
 
               <div class="card-head" style="margin-top:18px;">
-                <h2>Curated Online Reference Catalog</h2>
+                <h2>Reference Catalog</h2>
               </div>
-              <p class="hint">Metadata-only reference entries (no fake local tracks). Click to open external YouTube source or search lyrics.</p>
+              <p class="hint">External YouTube reference links (not downloaded locally).</p>
               <div id="catalogList" class="stack"></div>
             </div>
           </div>
         </section>
 
-        <!-- 6. AUDIO COPILOT -->
+        <!-- 6. TROUBLESHOOT -->
         <section class="tab-panel" id="tab-copilot">
           <div class="card">
             <div class="card-head">
-              <h2>Audio Copilot (Deterministic Diagnostics + Optional Local AI)</h2>
-              <label class="toggle">
-                <input type="checkbox" id="copilotEnableChk" /> Enable Local LLM Bridge
+              <h2>Audio Troubleshooter</h2>
+              <label class="switch-row">
+                <input type="checkbox" class="switch" id="copilotEnableChk" />
+                <span>Enable Local AI</span>
               </label>
             </div>
-            <p class="hint" id="copilotProbeInfo">Probing local Ollama / llama.cpp / Windows Speech / Whisper availability...</p>
+            <p class="hint" id="copilotProbeInfo">Checking local diagnostic &amp; AI availability...</p>
             <div class="form-grid" style="margin-bottom:12px;">
-              <label>Local AI Backend
+              <label>Backend
                 <select id="copilotBackendSelect">
-                  <option value="diagnostic_only">Offline Diagnostic Only (Zero Network)</option>
-                  <option value="ollama">Ollama (Local HTTP)</option>
-                  <option value="llama_cpp">llama.cpp server (OpenAI Local HTTP)</option>
+                  <option value="diagnostic_only">Offline Diagnostics Only</option>
+                  <option value="ollama">Ollama (Local)</option>
+                  <option value="llama_cpp">llama.cpp (Local)</option>
                 </select>
               </label>
-              <label>Local Loopback Endpoint
+              <label>Local Endpoint
                 <input type="text" id="copilotEndpointInput" placeholder="http://127.0.0.1:11434" />
               </label>
-              <label>Model (optional / installed)
+              <label>Model (optional)
                 <input type="text" id="copilotModelInput" placeholder="e.g. qwen3.5:0.8b" />
               </label>
               <div style="display:flex; align-items:flex-end;">
-                <button class="btn btn-ghost btn-sm" id="copilotSaveCfgBtn">Save Local AI Config</button>
+                <button class="btn btn-ghost btn-sm" id="copilotSaveCfgBtn" type="button">Save AI Config</button>
               </div>
             </div>
             <div class="btn-row" style="flex-wrap:wrap; margin-bottom:10px;">
-              <button class="btn btn-ghost copilot-q" data-q="Why is my Bluetooth speaker behind the main speaker?">Bluetooth behind?</button>
-              <button class="btn btn-ghost copilot-q" data-q="Why does this sound distorted?">Sound distorted?</button>
-              <button class="btn btn-ghost copilot-q" data-q="Why have I lost audio?">Lost audio?</button>
-              <button class="btn btn-ghost copilot-q" data-q="Why is the left speaker quieter?">Left speaker quieter?</button>
-              <button class="btn btn-ghost copilot-q" data-q="Why is my karaoke music out of sync?">Karaoke out of sync?</button>
-              <button class="btn btn-ghost copilot-q" data-q="Why are the lyrics or desktop overlay not working?">Desktop lyrics issue?</button>
+              <button class="btn btn-ghost btn-sm copilot-q" type="button" data-q="Why is my Bluetooth speaker behind the main speaker?">Bluetooth behind?</button>
+              <button class="btn btn-ghost btn-sm copilot-q" type="button" data-q="Why have I lost audio?">No audio?</button>
+              <button class="btn btn-ghost btn-sm copilot-q" type="button" data-q="Why does this sound distorted?">Distorted sound?</button>
+              <button class="btn btn-ghost btn-sm copilot-q" type="button" data-q="Why are the lyrics or desktop overlay not working?">Desktop lyrics issue?</button>
             </div>
             <div class="btn-row">
-              <input type="text" id="copilotQuestionInput" placeholder="Ask about audio sync, distortion, endpoints, karaoke, or lyrics..." style="flex:1;" />
-              <button class="btn btn-primary" id="copilotAskBtn">Ask Copilot</button>
+              <input type="text" id="copilotQuestionInput" placeholder="Describe an audio, Bluetooth, or lyrics issue..." style="flex:1;" />
+              <button class="btn btn-primary btn-sm" id="copilotAskBtn" type="button">Diagnose</button>
             </div>
-            <pre class="copilot-output" id="copilotAnswerBox">Ask a question or click a diagnostic prompt above. Copilot inspects real live engine measurements and only executes repairs you explicitly confirm.</pre>
+            <pre class="copilot-output" id="copilotAnswerBox">Select a quick issue above or describe what is happening. Repairs are only applied when you confirm.</pre>
             <div class="btn-row" id="copilotActionsRow" style="margin-top:10px;"></div>
           </div>
         </section>
 
-        <!-- 7. DIAGNOSTICS & SETTINGS -->
+        <!-- 7. SETTINGS & INFO -->
         <section class="tab-panel" id="tab-diagnostics">
           <div class="grid-2" style="margin-bottom:14px;">
             <div class="card" id="updatesCard">
               <div class="card-head">
-                <h2>App Updates &amp; Auto-Install</h2>
+                <h2>Updates</h2>
                 <span class="badge mono" id="updateVersionBadge">v1.0.0-dev</span>
               </div>
               <p class="hint" id="updateStatusMsg">Ready to check GitHub Releases for SHA-256 verified updates.</p>
@@ -574,13 +547,13 @@
                 <span class="mono" id="updateProgressPct">0%</span>
               </div>
               <div class="stack compact-stack" style="margin:10px 0;">
-                <label class="toggle"><input type="checkbox" id="autoCheckUpdatesChk" checked /> Check for updates automatically on startup</label>
-                <label class="toggle"><input type="checkbox" id="autoInstallUpdatesChk" checked /> Auto-install verified updates (checks exact SHA-256 &amp; size from version.json)</label>
-                <label class="toggle"><input type="checkbox" id="includePrereleaseChk" checked /> Include pre-release (<code>-dev</code>) builds</label>
+                <label class="switch-row"><input type="checkbox" class="switch" id="autoCheckUpdatesChk" checked /> Check for updates on startup</label>
+                <label class="switch-row"><input type="checkbox" class="switch" id="autoInstallUpdatesChk" checked /> Auto-install SHA-256 verified updates</label>
+                <label class="switch-row"><input type="checkbox" class="switch" id="includePrereleaseChk" checked /> Include pre-release (<code>-dev</code>) builds</label>
               </div>
               <div class="btn-row">
                 <button class="btn btn-ghost btn-sm" id="checkUpdatesBtn" type="button">Check for Updates</button>
-                <button class="btn btn-primary btn-sm hidden" id="installUpdateBtn" type="button">Download &amp; Install Update</button>
+                <button class="btn btn-primary btn-sm hidden" id="installUpdateBtn" type="button">Download &amp; Install</button>
                 <button class="btn btn-danger btn-sm hidden" id="cancelUpdateBtn" type="button">Cancel</button>
                 <a class="btn btn-ghost btn-sm" id="updateReleaseNotesLink" href="https://github.com/DLinacre/AUDIO-STUDIO/releases" target="_blank" rel="noopener">Release Notes</a>
               </div>
@@ -588,30 +561,30 @@
 
             <div class="card support-card" id="supportCard">
               <div class="card-head">
-                <h2>&#9829; LIN4CRE Audio Studio is Free</h2>
+                <h2>&#9829; Free &amp; Open</h2>
                 <span class="badge">Tips Welcome</span>
               </div>
               <p class="hint">
-                No ads, no paid tier, no account, and nothing locked behind a payment. Multi-speaker ASRC sync, desktop wallpaper lyrics, karaoke pitch &amp; stem tools, and the verified auto-updater are free for good.
+                No ads, no paid tiers, and nothing locked behind a paywall. Multi-speaker sync, desktop wallpaper lyrics, karaoke tools, and SHA-256 verified updates stay free.
               </p>
               <div class="btn-row" style="margin-top:12px;">
                 <a class="btn btn-support" href="https://www.paypal.me/dlinacre16" target="_blank" rel="noopener">&#9829; Show Support on PayPal</a>
-                <a class="btn btn-ghost btn-sm" href="https://lin4cre-audio-studio.vercel.app" target="_blank" rel="noopener">Setup Site</a>
+                <a class="btn btn-ghost btn-sm" href="https://lin4cre-audio-studio.vercel.app" target="_blank" rel="noopener">Project Page</a>
               </div>
-              <p class="hint mono" style="margin-top:10px;">paypal.me/dlinacre16 &bull; opens PayPal in your browser &bull; Audio Studio never sees or stores payment details</p>
+              <p class="hint mono" style="margin-top:10px;">paypal.me/dlinacre16 &bull; opens in your browser</p>
             </div>
           </div>
 
           <div class="card">
             <div class="card-head">
-              <h2>Live Hardware &amp; Clock Diagnostics</h2>
+              <h2>Hardware &amp; Clock Diagnostics</h2>
               <div class="btn-row">
-                <button class="btn btn-ghost" id="exportDiagBtn">Export Scrubbed Report</button>
-                <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">UI Theme
+                <button class="btn btn-ghost btn-sm" id="exportDiagBtn" type="button">Export Report</button>
+                <label class="inline-lbl">Theme
                   <select id="uiThemeSelect">
-                    <option value="cyberpunk">Cosmic Neon (Default)</option>
-                    <option value="velvet">Velvet Gold</option>
-                    <option value="midnight">Midnight Minimal</option>
+                    <option value="dark">Dark Slate (Default)</option>
+                    <option value="midnight">Obsidian</option>
+                    <option value="warm">Warm Charcoal</option>
                     <option value="light">Light Studio</option>
                   </select>
                 </label>
