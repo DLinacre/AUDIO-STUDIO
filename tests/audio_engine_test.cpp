@@ -1033,6 +1033,42 @@ void test_calibration_timing_compensation_and_undo() {
   assert(engine.undo_calibration(&err));
 }
 
+void test_pause_zero_underruns_and_primary_exclusivity() {
+  std::printf("[TEST] Engine pause zero-underruns & primary exclusivity...\n");
+  AudioEngine engine;
+  AudioFormat fmt;
+  fmt.sample_rate = 48000;
+  fmt.channels = 2;
+  fmt.bits_per_sample = 32;
+  fmt.format = SampleFormat::Float32;
+
+  OutputEndpointConfig a;
+  a.id = "ep-a"; a.name = "Speaker A"; a.is_primary = true; a.enabled = true; a.is_connected = true;
+  OutputEndpointConfig b;
+  b.id = "ep-b"; b.name = "Speaker B"; b.is_primary = false; b.enabled = true; b.is_connected = true;
+  engine.upsert_endpoint_config(a);
+  engine.upsert_endpoint_config(b);
+  engine.update_primary_capture_info("ep-b", "Speaker B", fmt, 10.0);
+
+  auto diag1 = engine.get_diagnostics();
+  assert(diag1.endpoints.size() == 2);
+  assert(!diag1.endpoints[0].is_primary && diag1.endpoints[1].is_primary);
+
+  std::vector<float> cap(480 * 2, 0.25f);
+  engine.push_loopback_audio(reinterpret_cast<const uint8_t*>(cap.data()), 480, fmt, false, 10000000ULL);
+  engine.set_paused(true);
+
+  std::vector<float> out(480 * 2, 1.0f);
+  bool silent = false;
+  for (int i = 0; i < 20; ++i) {
+    assert(engine.pull_endpoint_audio("ep-a", 480, 0.01,
+                                      reinterpret_cast<uint8_t*>(out.data()), fmt, &silent));
+    assert(silent);
+  }
+  auto diag2 = engine.get_diagnostics();
+  assert(diag2.endpoints[0].underruns == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1049,6 +1085,7 @@ int main() {
   test_bluetooth_discovery_manager();
   test_independent_pitch_and_speed();
   test_calibration_timing_compensation_and_undo();
+  test_pause_zero_underruns_and_primary_exclusivity();
   std::printf("ALL AUDIO ENGINE TESTS PASSED!\n");
   return 0;
 }

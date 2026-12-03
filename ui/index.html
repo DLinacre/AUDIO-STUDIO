@@ -407,8 +407,12 @@
                     <option value="5">Deep</option>
                   </select>
                 </label>
-                <label>Mic Gain <input type="range" id="micGainSlider" min="0.2" max="2.5" step="0.05" value="1.0" /></label>
-                <label>Reverb Mix <input type="range" id="micReverbSlider" min="0" max="0.85" step="0.05" value="0.25" /></label>
+                <label>Mic Gain <span class="mono" id="micGainVal">1.00x</span>
+                  <input type="range" id="micGainSlider" min="0.2" max="2.5" step="0.05" value="1.0" />
+                </label>
+                <label>Reverb Mix <span class="mono" id="micReverbVal">25%</span>
+                  <input type="range" id="micReverbSlider" min="0" max="0.85" step="0.05" value="0.25" />
+                </label>
               </div>
               <div class="btn-row" style="margin-top:14px;">
                 <button class="btn btn-primary btn-sm" id="recStartBtn" type="button">Start WAV Recording</button>

@@ -284,7 +284,14 @@ EngineMode AudioEngine::mode() const {
 }
 
 void AudioEngine::set_paused(bool paused) {
-  paused_atomic_.store(paused);
+  bool prev = paused_atomic_.exchange(paused);
+  if (prev && !paused) {
+    auto list = snapshot_slots();
+    for (const auto& s : list) {
+      std::lock_guard<std::mutex> lock(s->mu);
+      s->primed = false;
+    }
+  }
 }
 
 bool AudioEngine::is_paused() const {
@@ -1619,7 +1626,7 @@ bool AudioEngine::pull_endpoint_audio(const std::string& id,
   }
 
   std::lock_guard<std::mutex> sl(slot->mu);
-  if (!slot->primed || !slot->cfg.is_connected) {
+  if (paused_atomic_.load() || !slot->primed || !slot->cfg.is_connected) {
     std::memset(out_raw, 0, frames * out_fmt.block_align());
     if (out_is_silent) *out_is_silent = true;
     return true;
@@ -1737,7 +1744,9 @@ EngineDiagnostics AudioEngine::get_diagnostics() const {
     OutputEndpointDiagnostics ed;
     ed.id = s->cfg.id;
     ed.name = s->cfg.name;
-    ed.is_primary = (s->cfg.id == d.primary_device_id) || s->cfg.is_primary;
+    ed.is_primary = !d.primary_device_id.empty()
+                        ? (s->cfg.id == d.primary_device_id)
+                        : s->cfg.is_primary;
     ed.is_bluetooth = s->cfg.is_bluetooth;
     ed.is_hands_free = s->cfg.is_hands_free;
     ed.is_connected = s->cfg.is_connected;

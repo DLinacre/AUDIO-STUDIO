@@ -57,6 +57,17 @@ body[data-theme="light"] {
 
 * { box-sizing: border-box; }
 html, body { height: 100%; }
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover { background: var(--muted); }
 body {
   margin: 0;
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -727,6 +738,18 @@ input[type="checkbox"].switch:disabled {
   gap: 8px;
 }
 .endpoint-row.is-bt { border-color: rgba(59, 130, 246, 0.4); }
+.endpoint-row.is-primary { border-color: rgba(16, 185, 129, 0.45); }
+.endpoint-row.is-mirrored { border-color: rgba(59, 130, 246, 0.55); }
+.btn.is-toggled {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: var(--text);
+}
+.btn.is-paused {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: var(--text);
+}
 .endpoint-top, .lib-top {
   display: flex;
   justify-content: space-between;
