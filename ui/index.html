@@ -36,7 +36,7 @@
           <span>L</span><div class="meter"><div class="meter-fill" id="meterL"></div></div>
           <span>R</span><div class="meter"><div class="meter-fill" id="meterR"></div></div>
         </div>
-        <label class="vol-box" title="Master Volume (Studio Player)">
+        <label class="vol-box" title="Master Volume (Windows Audio Mirror &amp; Studio Player)">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
           <input type="range" id="masterVolSlider" min="0" max="1.5" step="0.01" value="1" />
         </label>
@@ -89,7 +89,7 @@
 
         <div class="sidebar-footer">
           <canvas id="sidebarSpectrumCanvas" width="180" height="48" aria-label="Live audio spectrum"></canvas>
-          <div class="sidebar-ver mono" id="sidebarVersionTag">v1.0.0-dev</div>
+          <div class="sidebar-ver mono" id="sidebarVersionTag">v1.1.0-dev</div>
         </div>
       </aside>
 
@@ -211,6 +211,10 @@
                 <div id="railDevicesList" class="rail-device-list">
                   <div class="hint">Scanning audio devices...</div>
                 </div>
+                <div class="rail-scenes-wrap hidden" id="railScenesWrap">
+                  <div class="hint" style="margin:6px 0 4px;">Saved Scenes</div>
+                  <div id="railScenesList" class="scenes-bar"></div>
+                </div>
                 <div class="rail-sync-meta mono" id="railDriftSummary">Waiting for active audio endpoints</div>
                 <div class="btn-row" style="margin-top:10px;">
                   <button class="btn btn-primary btn-sm" id="railScanBtBtn" type="button">Scan</button>
@@ -280,6 +284,14 @@
 
             <div id="discoveredBtBanner" class="bt-discovery-strip">
               Checking connected Bluetooth &amp; audio devices...
+            </div>
+
+            <div class="scenes-panel">
+              <div class="scenes-input-row">
+                <input type="text" id="sceneNameInput" placeholder="Scene name (e.g. Living Room Party)" maxlength="64" />
+                <button class="btn btn-ghost btn-sm" id="saveSceneBtn" type="button">Save Scene</button>
+              </div>
+              <div id="scenesBar" class="scenes-bar"></div>
             </div>
           </div>
 
@@ -457,7 +469,10 @@
               </div>
               <div class="form-grid">
                 <label>Audio File Path (.wav, .mp3, .flac)
-                  <input type="text" id="importPathInput" placeholder="C:\Music\song.mp3" />
+                  <div class="btn-row" style="gap:6px;">
+                    <input type="text" id="importPathInput" placeholder="C:\Music\song.mp3" style="flex:1; min-width:140px;" />
+                    <button class="btn btn-ghost btn-sm" id="importBrowseBtn" type="button">Browse...</button>
+                  </div>
                 </label>
                 <label>Title (optional)
                   <input type="text" id="importTitleInput" placeholder="Auto-detected" />
@@ -542,7 +557,7 @@
             <div class="card" id="updatesCard">
               <div class="card-head">
                 <h2>Updates</h2>
-                <span class="badge mono" id="updateVersionBadge">v1.0.0-dev</span>
+                <span class="badge mono" id="updateVersionBadge">v1.1.0-dev</span>
               </div>
               <p class="hint" id="updateStatusMsg">Ready to check GitHub Releases for SHA-256 verified updates.</p>
               <div class="update-meta mono" id="updateMetaLine">Channel: development &bull; Latest: -- &bull; SHA-256: --</div>
@@ -596,6 +611,9 @@
             </div>
             <div id="diagTableWrap" class="diag-table-wrap"></div>
             <pre class="copilot-output hidden" id="diagReportBox"></pre>
+            <div class="hint mono" style="margin-top:10px;">
+              Shortcuts: Space (Play/Pause Studio Player) &bull; M (Mute/Unmute Master) &bull; &larr; / &rarr; (Seek &plusmn;5s) &bull; P (Pause/Resume Audio Engine)
+            </div>
           </div>
         </section>
       </main>

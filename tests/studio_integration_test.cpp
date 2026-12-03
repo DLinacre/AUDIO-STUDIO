@@ -687,6 +687,91 @@ void test_updater_manifest_sha256_and_routes(const std::string& tmp_dir) {
   CHECK(upd_inst.status == 409);
 }
 
+void test_speaker_scenes_and_soft_limiter(const std::string& tmp_dir) {
+  std::cout << "-- Testing v1.1.0 Speaker Scenes, soft_limiter persistence & pick-file --\n";
+  std::string lib_dir = tmp_dir + "/scenes_lib";
+  studio::audio::AudioEngine engine;
+  studio::audio::OutputEndpointConfig ep1;
+  ep1.id = "sp-desk";
+  ep1.name = "Desk Monitor";
+  ep1.is_primary = true;
+  ep1.enabled = true;
+  ep1.dsp.volume = 0.8f;
+  ep1.dsp.soft_limiter = false;
+  engine.upsert_endpoint_config(ep1);
+
+  studio::audio::OutputEndpointConfig ep2;
+  ep2.id = "sp-room";
+  ep2.name = "Living Room BT";
+  ep2.is_bluetooth = true;
+  ep2.enabled = true;
+  ep2.user_offset_ms = 45.0;
+  ep2.dsp.volume = 1.1f;
+  ep2.dsp.soft_limiter = true;
+  engine.upsert_endpoint_config(ep2);
+
+  studio::library::MusicLibrary lib(lib_dir);
+  lib.load();
+  studio::server::StudioServer srv(engine, lib, fs::current_path().string() + "/ui");
+  std::string host = "127.0.0.1:45001";
+
+  // 1. Save a Speaker Scene
+  auto save_r = srv.handle_http_request(
+      {"POST", "/api/scenes", "", {{"host", host}, {"x-studio-token", srv.token()}},
+       R"({"action":"save","name":"Living Room Party"})"});
+  CHECK(save_r.status == 200);
+  CHECK(save_r.body.find("\"id\":\"living_room_party\"") != std::string::npos);
+
+  // 2. Change endpoint volume + soft_limiter, verify persistence
+  auto ep_r = srv.handle_http_request(
+      {"POST", "/api/routing/endpoint", "", {{"host", host}, {"x-studio-token", srv.token()}},
+       R"({"id":"sp-room","volume":0.35,"enabled":false,"soft_limiter":false})"});
+  CHECK(ep_r.status == 200);
+  bool found_room = false;
+  for (const auto& c : engine.get_endpoint_configs()) {
+    if (c.id == "sp-room") {
+      found_room = true;
+      CHECK(!c.enabled);
+      CHECK(!c.dsp.soft_limiter);
+      CHECK(std::abs(c.dsp.volume - 0.35f) < 0.01f);
+    }
+  }
+  CHECK(found_room);
+
+  // 3. Re-load library from disk and confirm scene + soft_limiter persisted cleanly
+  studio::library::MusicLibrary lib2(lib_dir);
+  lib2.load();
+  auto s2 = lib2.get_settings();
+  CHECK(s2.scenes.size() == 1);
+  CHECK(s2.scenes[0].id == "living_room_party");
+  CHECK(s2.scenes[0].endpoints.size() == 2);
+
+  // 4. Apply saved scene -> restores sp-room enabled=true, volume=1.1, soft_limiter=true
+  auto app_r = srv.handle_http_request(
+      {"POST", "/api/scenes", "", {{"host", host}, {"x-studio-token", srv.token()}},
+       R"({"action":"apply","id":"living_room_party"})"});
+  CHECK(app_r.status == 200);
+  for (const auto& c : engine.get_endpoint_configs()) {
+    if (c.id == "sp-room") {
+      CHECK(c.enabled);
+      CHECK(c.dsp.soft_limiter);
+      CHECK(std::abs(c.dsp.volume - 1.1f) < 0.01f);
+    }
+  }
+
+  // 5. Delete scene
+  auto del_r = srv.handle_http_request(
+      {"POST", "/api/scenes", "", {{"host", host}, {"x-studio-token", srv.token()}},
+       R"({"action":"delete","id":"living_room_party"})"});
+  CHECK(del_r.status == 200);
+  CHECK(lib.get_settings().scenes.empty());
+
+  // 6. Native file picker returns honest 503 on Linux headless
+  auto pick_r = srv.handle_http_request(
+      {"POST", "/api/library/pick-file", "", {{"host", host}, {"x-studio-token", srv.token()}}, "{}"});
+  CHECK(pick_r.status == 503);
+}
+
 }  // namespace
 
 int main() {
@@ -701,6 +786,7 @@ int main() {
   test_desktop_lyrics_smtc_timing(tmp_dir);
   test_copilot_local_backends_and_security(tmp_dir);
   test_updater_manifest_sha256_and_routes(tmp_dir);
+  test_speaker_scenes_and_soft_limiter(tmp_dir);
 
   fs::remove_all(tmp_dir, ec);
   if (g_failures > 0) {

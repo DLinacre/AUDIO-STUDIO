@@ -462,8 +462,11 @@ void AudioEngine::set_vocal_mix(VocalMixMode mode, float mix_level) {
 }
 
 void AudioEngine::set_master_volume(float vol, bool muted) {
+  float clamped = std::clamp(vol, 0.0f, 1.5f);
+  master_volume_atomic_.store(clamped);
+  master_muted_atomic_.store(muted);
   std::lock_guard<std::mutex> lock(transport_mu_);
-  master_volume_ = std::clamp(vol, 0.0f, 1.5f);
+  master_volume_ = clamped;
   master_muted_ = muted;
 }
 
@@ -1300,8 +1303,17 @@ void AudioEngine::push_loopback_audio(const uint8_t* raw_data,
     }
 
     if (mode() == EngineMode::LoopbackMirror) {
+      float m_vol = master_muted_atomic_.load() ? 0.0f : master_volume_atomic_.load();
+      bool m_silent = is_silent || (m_vol <= 1e-6f);
+      if (m_silent) {
+        std::fill(buf, buf + use_frames * 2, 0.0f);
+      } else if (std::abs(m_vol - 1.0f) > 1e-4f) {
+        for (size_t i = 0; i < use_frames * 2; ++i) {
+          buf[i] *= m_vol;
+        }
+      }
       // Distribute under local buf pointer while holding primary_mu_ so loopback_scratch_ isn't overwritten
-      distribute_stereo_to_slots(buf, use_frames, fmt.sample_rate, is_silent, active_primary_id_);
+      distribute_stereo_to_slots(buf, use_frames, fmt.sample_rate, m_silent, active_primary_id_);
     }
   }
 }

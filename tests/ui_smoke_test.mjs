@@ -339,7 +339,7 @@ await window.refreshState();
 assert(!hdrUpdateBtn.classList.contains("hidden"), "Header update button must appear when update_available=true");
 assert(!window.document.getElementById("installUpdateBtn").classList.contains("hidden"), "Install Update button must appear");
 
-// 10. Exercise scan button, follow_windows_default toggle, diagnostic export, copilot ask, whisper save, update check
+// 10. Exercise scan button, follow_windows_default toggle, diagnostic export, copilot ask, whisper save, update check, scenes & browse
 const followChk = window.document.getElementById("railFollowDefaultChk");
 assert(followChk && followChk.checked === true, "Expected Follow Windows Default checked by default");
 followChk.checked = false;
@@ -349,6 +349,11 @@ window.document.getElementById("exportDiagBtn").click();
 window.document.getElementById("copilotAskBtn").click();
 window.document.getElementById("whisperSaveBtn").click();
 window.document.getElementById("checkUpdatesBtn").click();
+currentStatePayload.scenes = [{ id: "desk_only", name: "Desk Only", follow_windows_default: true, endpoint_count: 2 }];
+await window.refreshState();
+assert(window.document.getElementById("scenesBar").textContent.includes("Desk Only"), "Scene chip missing in #scenesBar");
+assert(!window.document.getElementById("railScenesWrap").classList.contains("hidden"), "Rail scenes wrap should show when scenes exist");
+assert(window.document.getElementById("importBrowseBtn"), "#importBrowseBtn missing");
 await wait(50);
 
 assert.equal(errors.length, 0, `Errors detected during UI smoke test:\n${errors.join("\n")}`);

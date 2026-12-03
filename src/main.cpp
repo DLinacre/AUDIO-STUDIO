@@ -334,6 +334,7 @@ int main(int argc, char** argv) {
         cfg.dsp.channel_mode = static_cast<studio::audio::ChannelMode>(std::clamp(saved.channel_mode, 0, 3));
         cfg.dsp.clarity = static_cast<studio::audio::ClarityPreset>(std::clamp(saved.clarity_preset, 0, 2));
         cfg.dsp.bypass = saved.bypass;
+        cfg.dsp.soft_limiter = saved.soft_limiter;
         break;
       }
     }
