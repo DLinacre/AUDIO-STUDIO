@@ -288,11 +288,19 @@ int main(int argc, char** argv) {
 
   studio::audio::AudioEngine engine;
   engine.set_master_volume(settings.master_volume, false);
+  engine.set_follow_windows_default(settings.follow_windows_default);
 
 #ifdef _WIN32
   studio::audio::WasapiBackend wasapi(engine, bt_watcher_path);
   auto devs = wasapi.enumerate_devices();
-  std::string primary_id = settings.primary_device_id;
+  std::string primary_id;
+  if (settings.follow_windows_default) {
+    for (const auto& d : devs) {
+      if (d.is_default_render && !d.is_capture) { primary_id = d.id; break; }
+    }
+  } else {
+    primary_id = settings.primary_device_id;
+  }
   if (primary_id.empty()) {
     for (const auto& d : devs) {
       if (d.is_default_render && !d.is_capture) { primary_id = d.id; break; }

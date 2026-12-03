@@ -799,6 +799,11 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
          << "\"measured_reference_id\":\"" << studio::library::json_escape(ep.latency.measured_reference_id) << "\","
          << "\"total_delay_ms\":" << (ep.latency.total_pipeline_ms() + ep.latency.user_offset_ms) << ","
          << "\"applied_delay_ms\":" << ep.buffer_depth_ms << ","
+         << "\"volume\":" << ep.dsp.volume << ","
+         << "\"muted\":" << (ep.dsp.muted ? "true" : "false") << ","
+         << "\"channel_mode\":" << static_cast<int>(ep.dsp.channel_mode) << ","
+         << "\"clarity\":" << static_cast<int>(ep.dsp.clarity) << ","
+         << "\"bypass\":" << (ep.dsp.bypass ? "true" : "false") << ","
          << "\"last_error\":\"" << studio::library::json_escape(ep.last_error) << "\""
          << "}";
     }
@@ -820,6 +825,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "\"desktop_detail\":\"" << studio::library::json_escape(lyr.desktop_detail) << "\""
        << "},\"settings\":{"
        << "\"ui_theme\":\"" << studio::library::json_escape(settings.ui_theme) << "\","
+       << "\"follow_windows_default\":" << (engine_.follow_windows_default() ? "true" : "false") << ","
        << "\"global_bypass_dsp\":" << (settings.global_bypass_dsp ? "true" : "false") << ","
        << "\"clarity_preset\":" << settings.clarity_preset << ","
        << "\"desktop_mode\":\"" << studio::library::json_escape(settings.desktop_mode) << "\","
@@ -909,13 +915,22 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     if (mode == "loopback") engine_.set_mode(studio::audio::EngineMode::LoopbackMirror);
     else if (mode == "studio_transport") engine_.set_mode(studio::audio::EngineMode::StudioTransport);
     if (const auto* p = body_json.find("paused")) engine_.set_paused(p->b);
+    auto s = library_.get_settings();
+    bool s_dirty = false;
+    if (const auto* fw = body_json.find("follow_windows_default")) {
+      engine_.set_follow_windows_default(fw->b);
+      s.follow_windows_default = fw->b;
+      s_dirty = true;
+    }
     std::string pid = body_json.get_str("primary_device_id");
     if (!pid.empty()) {
+      engine_.set_follow_windows_default(false);
       engine_.set_primary_device(pid);
-      auto s = library_.get_settings();
+      s.follow_windows_default = false;
       s.primary_device_id = pid;
-      library_.update_settings(s);
+      s_dirty = true;
     }
+    if (s_dirty) library_.update_settings(s);
     if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
     return json_resp(200, "{\"ok\":true}");
   }
@@ -1657,6 +1672,11 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
   if (req.method == "POST" && req.path == "/api/settings") {
     auto s = library_.get_settings();
     if (!body_json.get_str("ui_theme").empty()) s.ui_theme = body_json.get_str("ui_theme");
+    if (const auto* v = body_json.find("follow_windows_default")) {
+      s.follow_windows_default = v->b;
+      engine_.set_follow_windows_default(v->b);
+      if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
+    }
     if (const auto* v = body_json.find("copilot_enabled")) s.copilot_enabled = v->b;
     if (body_json.find("copilot_backend")) {
       std::string bk = body_json.get_str("copilot_backend");

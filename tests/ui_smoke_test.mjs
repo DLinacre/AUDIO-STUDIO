@@ -43,7 +43,7 @@ let currentStatePayload = {
   mic_note: "--",
   mic_pitch_hz: 0.0,
   mic_peak: 0.0,
-  settings: { ui_theme: "cyberpunk", copilot_enabled: true },
+  settings: { ui_theme: "dark", follow_windows_default: true, copilot_enabled: true },
   lyrics: {
     desktop_phase: "standby",
     desktop_detail: "Waiting for Windows Explorer desktop",
@@ -88,6 +88,11 @@ let currentStatePayload = {
       measured_relative_delay_ms: 0.0,
       total_delay_ms: 10.0,
       applied_delay_ms: 0.0,
+      volume: 1.0,
+      muted: false,
+      channel_mode: 0,
+      clarity: 0,
+      bypass: true,
       underruns: 0,
       recovery_events: 0,
       last_error: ""
@@ -117,6 +122,11 @@ let currentStatePayload = {
       measured_relative_delay_ms: 92.4,
       total_delay_ms: 24.0,
       applied_delay_ms: 0.0,
+      volume: 0.85,
+      muted: false,
+      channel_mode: 0,
+      clarity: 0,
+      bypass: true,
       underruns: 0,
       recovery_events: 0,
       last_error: ""
@@ -329,7 +339,11 @@ await window.refreshState();
 assert(!hdrUpdateBtn.classList.contains("hidden"), "Header update button must appear when update_available=true");
 assert(!window.document.getElementById("installUpdateBtn").classList.contains("hidden"), "Install Update button must appear");
 
-// 10. Exercise scan button, diagnostic export, copilot ask, whisper save, update check
+// 10. Exercise scan button, follow_windows_default toggle, diagnostic export, copilot ask, whisper save, update check
+const followChk = window.document.getElementById("railFollowDefaultChk");
+assert(followChk && followChk.checked === true, "Expected Follow Windows Default checked by default");
+followChk.checked = false;
+followChk.dispatchEvent(new window.Event("change"));
 window.document.getElementById("scanDevicesBtn").click();
 window.document.getElementById("exportDiagBtn").click();
 window.document.getElementById("copilotAskBtn").click();
