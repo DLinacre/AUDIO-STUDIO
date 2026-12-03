@@ -48,6 +48,15 @@ struct EndpointSavedConfig {
   int channel_mode = 0;    // 0=Stereo, 1=MonoSum, 2=LeftOnly, 3=RightOnly
   int clarity_preset = 0;  // 0=Off (natural default)
   bool bypass = true;
+  bool soft_limiter = true;
+};
+
+struct SpeakerScene {
+  std::string id;
+  std::string name;
+  bool follow_windows_default = true;
+  std::string primary_device_id;
+  std::vector<EndpointSavedConfig> endpoints;
 };
 
 struct StudioSettings {
@@ -95,6 +104,7 @@ struct StudioSettings {
   bool include_prerelease_updates = true;
 
   std::vector<EndpointSavedConfig> endpoints;
+  std::vector<SpeakerScene> scenes;
 };
 
 // Validates that `id` is strictly [a-zA-Z0-9_-]{1,64} (blocks path traversal).

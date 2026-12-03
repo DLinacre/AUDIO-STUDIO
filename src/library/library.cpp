@@ -317,23 +317,53 @@ bool MusicLibrary::load() {
       if (const auto* v = j.find("include_prerelease_updates")) settings_.include_prerelease_updates = v->b;
 
       settings_.endpoints.clear();
+      auto parse_endpoint_cfg = [](const ytl::JValue& ep) -> EndpointSavedConfig {
+        EndpointSavedConfig c;
+        c.id = ep.get_str("id");
+        c.name = ep.get_str("name");
+        if (const auto* b = ep.find("enabled")) c.enabled = b->b;
+        if (const auto* b = ep.find("is_bluetooth")) c.is_bluetooth = b->b;
+        c.bluetooth_latency_ms = ep.get_num("bluetooth_latency_ms", 0.0);
+        c.user_offset_ms = ep.get_num("user_offset_ms", 0.0);
+        c.volume = static_cast<float>(ep.get_num("volume", 1.0));
+        if (const auto* b = ep.find("muted")) c.muted = b->b;
+        c.channel_mode = static_cast<int>(ep.get_num("channel_mode", 0));
+        c.clarity_preset = static_cast<int>(ep.get_num("clarity_preset", 0));
+        if (const auto* b = ep.find("bypass")) c.bypass = b->b;
+        if (const auto* b = ep.find("soft_limiter")) c.soft_limiter = b->b;
+        return c;
+      };
       if (const auto* eps = j.find("endpoints")) {
         if (eps->is_array()) {
           for (const auto& ep : eps->arr) {
             if (!ep.is_object()) continue;
-            EndpointSavedConfig c;
-            c.id = ep.get_str("id");
-            c.name = ep.get_str("name");
-            if (const auto* b = ep.find("enabled")) c.enabled = b->b;
-            if (const auto* b = ep.find("is_bluetooth")) c.is_bluetooth = b->b;
-            c.bluetooth_latency_ms = ep.get_num("bluetooth_latency_ms", 0.0);
-            c.user_offset_ms = ep.get_num("user_offset_ms", 0.0);
-            c.volume = static_cast<float>(ep.get_num("volume", 1.0));
-            if (const auto* b = ep.find("muted")) c.muted = b->b;
-            c.channel_mode = static_cast<int>(ep.get_num("channel_mode", 0));
-            c.clarity_preset = static_cast<int>(ep.get_num("clarity_preset", 0));
-            if (const auto* b = ep.find("bypass")) c.bypass = b->b;
+            EndpointSavedConfig c = parse_endpoint_cfg(ep);
             if (!c.id.empty()) settings_.endpoints.push_back(std::move(c));
+          }
+        }
+      }
+      settings_.scenes.clear();
+      if (const auto* scs = j.find("scenes")) {
+        if (scs->is_array()) {
+          for (const auto& sc : scs->arr) {
+            if (!sc.is_object()) continue;
+            SpeakerScene scene;
+            scene.id = sc.get_str("id");
+            scene.name = sc.get_str("name");
+            if (const auto* b = sc.find("follow_windows_default")) scene.follow_windows_default = b->b;
+            scene.primary_device_id = sc.get_str("primary_device_id");
+            if (const auto* seps = sc.find("endpoints")) {
+              if (seps->is_array()) {
+                for (const auto& ep : seps->arr) {
+                  if (!ep.is_object()) continue;
+                  EndpointSavedConfig c = parse_endpoint_cfg(ep);
+                  if (!c.id.empty()) scene.endpoints.push_back(std::move(c));
+                }
+              }
+            }
+            if (!scene.id.empty() && !scene.name.empty()) {
+              settings_.scenes.push_back(std::move(scene));
+            }
           }
         }
       }
@@ -448,9 +478,8 @@ bool MusicLibrary::save_settings_locked() {
      << "  \"auto_install_updates\": " << (settings_.auto_install_updates ? "true" : "false") << ",\n"
      << "  \"include_prerelease_updates\": " << (settings_.include_prerelease_updates ? "true" : "false") << ",\n"
      << "  \"endpoints\": [\n";
-  for (size_t i = 0; i < settings_.endpoints.size(); ++i) {
-    const auto& c = settings_.endpoints[i];
-    os << "    {"
+  auto write_ep_json = [&os](const EndpointSavedConfig& c) {
+    os << "{"
        << "\"id\":\"" << json_escape(c.id) << "\","
        << "\"name\":\"" << json_escape(c.name) << "\","
        << "\"enabled\":" << (c.enabled ? "true" : "false") << ","
@@ -461,9 +490,32 @@ bool MusicLibrary::save_settings_locked() {
        << "\"muted\":" << (c.muted ? "true" : "false") << ","
        << "\"channel_mode\":" << c.channel_mode << ","
        << "\"clarity_preset\":" << c.clarity_preset << ","
-       << "\"bypass\":" << (c.bypass ? "true" : "false")
+       << "\"bypass\":" << (c.bypass ? "true" : "false") << ","
+       << "\"soft_limiter\":" << (c.soft_limiter ? "true" : "false")
        << "}";
+  };
+  for (size_t i = 0; i < settings_.endpoints.size(); ++i) {
+    os << "    ";
+    write_ep_json(settings_.endpoints[i]);
     if (i + 1 < settings_.endpoints.size()) os << ",";
+    os << "\n";
+  }
+  os << "  ],\n"
+     << "  \"scenes\": [\n";
+  for (size_t i = 0; i < settings_.scenes.size(); ++i) {
+    const auto& sc = settings_.scenes[i];
+    os << "    {"
+       << "\"id\":\"" << json_escape(sc.id) << "\","
+       << "\"name\":\"" << json_escape(sc.name) << "\","
+       << "\"follow_windows_default\":" << (sc.follow_windows_default ? "true" : "false") << ","
+       << "\"primary_device_id\":\"" << json_escape(sc.primary_device_id) << "\","
+       << "\"endpoints\":[";
+    for (size_t j = 0; j < sc.endpoints.size(); ++j) {
+      if (j > 0) os << ",";
+      write_ep_json(sc.endpoints[j]);
+    }
+    os << "]}";
+    if (i + 1 < settings_.scenes.size()) os << ",";
     os << "\n";
   }
   os << "  ]\n}\n";

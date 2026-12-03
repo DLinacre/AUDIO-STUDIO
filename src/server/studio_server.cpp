@@ -18,6 +18,8 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include <commdlg.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 using sock_t = SOCKET;
@@ -804,7 +806,20 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
          << "\"channel_mode\":" << static_cast<int>(ep.dsp.channel_mode) << ","
          << "\"clarity\":" << static_cast<int>(ep.dsp.clarity) << ","
          << "\"bypass\":" << (ep.dsp.bypass ? "true" : "false") << ","
+         << "\"soft_limiter\":" << (ep.dsp.soft_limiter ? "true" : "false") << ","
          << "\"last_error\":\"" << studio::library::json_escape(ep.last_error) << "\""
+         << "}";
+    }
+    os << "],\"scenes\":[";
+    for (size_t i = 0; i < settings.scenes.size(); ++i) {
+      const auto& sc = settings.scenes[i];
+      if (i > 0) os << ",";
+      os << "{"
+         << "\"id\":\"" << studio::library::json_escape(sc.id) << "\","
+         << "\"name\":\"" << studio::library::json_escape(sc.name) << "\","
+         << "\"follow_windows_default\":" << (sc.follow_windows_default ? "true" : "false") << ","
+         << "\"primary_device_id\":\"" << studio::library::json_escape(sc.primary_device_id) << "\","
+         << "\"endpoint_count\":" << sc.endpoints.size()
          << "}";
     }
     os << "],\"spectrum\":[";
@@ -844,7 +859,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "},\"update\":"
        << (bridge_.get_update_status_json
                ? bridge_.get_update_status_json()
-               : "{\"current_version\":\"1.0.0-dev\",\"current_channel\":\"development\",\"state\":\"idle\",\"update_available\":false,\"busy\":false,\"support_url\":\"https://www.paypal.me/dlinacre16\",\"site_url\":\"https://lin4cre-audio-studio.vercel.app\"}")
+               : "{\"current_version\":\"1.1.0-dev\",\"current_channel\":\"development\",\"state\":\"idle\",\"update_available\":false,\"busy\":false,\"support_url\":\"https://www.paypal.me/dlinacre16\",\"site_url\":\"https://lin4cre-audio-studio.vercel.app\"}")
        << "}";
     return json_resp(200, os.str());
   }
@@ -956,6 +971,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     if (const auto* v = body_json.find("volume")) cfg.dsp.volume = static_cast<float>(std::clamp(v->num, 0.0, 2.0));
     if (const auto* v = body_json.find("muted")) cfg.dsp.muted = v->b;
     if (const auto* v = body_json.find("bypass")) cfg.dsp.bypass = v->b;
+    if (const auto* v = body_json.find("soft_limiter")) cfg.dsp.soft_limiter = v->b;
     if (const auto* v = body_json.find("clarity")) {
       int p = static_cast<int>(v->num);
       cfg.dsp.clarity = static_cast<studio::audio::ClarityPreset>(std::clamp(p, 0, 2));
@@ -980,6 +996,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
         sep.volume = cfg.dsp.volume;
         sep.muted = cfg.dsp.muted;
         sep.bypass = cfg.dsp.bypass;
+        sep.soft_limiter = cfg.dsp.soft_limiter;
         sep.clarity_preset = static_cast<int>(cfg.dsp.clarity);
         sep.channel_mode = static_cast<int>(cfg.dsp.channel_mode);
         found = true;
@@ -994,6 +1011,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
       sep.user_offset_ms = cfg.user_offset_ms;
       sep.volume = cfg.dsp.volume; sep.muted = cfg.dsp.muted;
       sep.bypass = cfg.dsp.bypass;
+      sep.soft_limiter = cfg.dsp.soft_limiter;
       sep.clarity_preset = static_cast<int>(cfg.dsp.clarity);
       sep.channel_mode = static_cast<int>(cfg.dsp.channel_mode);
       s.endpoints.push_back(std::move(sep));
@@ -1001,6 +1019,154 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     library_.update_settings(s);
     if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
     return json_resp(200, "{\"ok\":true}");
+  }
+
+  // 3b. Speaker Scenes / Room Presets
+  if (req.method == "GET" && req.path == "/api/scenes") {
+    auto s = library_.get_settings();
+    std::ostringstream os;
+    os << "{\"ok\":true,\"scenes\":[";
+    for (size_t i = 0; i < s.scenes.size(); ++i) {
+      const auto& sc = s.scenes[i];
+      if (i > 0) os << ",";
+      os << "{"
+         << "\"id\":\"" << studio::library::json_escape(sc.id) << "\","
+         << "\"name\":\"" << studio::library::json_escape(sc.name) << "\","
+         << "\"follow_windows_default\":" << (sc.follow_windows_default ? "true" : "false") << ","
+         << "\"primary_device_id\":\"" << studio::library::json_escape(sc.primary_device_id) << "\","
+         << "\"endpoint_count\":" << sc.endpoints.size()
+         << "}";
+    }
+    os << "]}";
+    return json_resp(200, os.str());
+  }
+
+  if (req.method == "POST" && req.path == "/api/scenes") {
+    std::string action = body_json.get_str("action");
+    if (action.empty()) action = "save";
+    auto s = library_.get_settings();
+
+    if (action == "save") {
+      std::string name = ytl::trim(body_json.get_str("name"));
+      if (name.empty()) return json_error(400, "Scene name is required.");
+      if (name.size() > 64) name.resize(64);
+      std::string id = body_json.get_str("id");
+      if (id.empty()) {
+        for (unsigned char ch : name) {
+          if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            id.push_back(static_cast<char>(std::tolower(ch)));
+          } else if (ch == ' ') {
+            if (id.empty() || id.back() != '_') id.push_back('_');
+          }
+        }
+        while (!id.empty() && id.back() == '_') id.pop_back();
+        if (id.empty()) {
+          id = "scene_" + std::to_string(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch()).count());
+        }
+        if (id.size() > 64) id.resize(64);
+      }
+      if (!studio::library::is_safe_id(id)) {
+        return json_error(400, "Scene id must contain only letters, digits, underscores, or hyphens.");
+      }
+
+      studio::library::SpeakerScene sc;
+      sc.id = id;
+      sc.name = name;
+      sc.follow_windows_default = engine_.follow_windows_default();
+      sc.primary_device_id = engine_.get_diagnostics().primary_device_id;
+      for (const auto& ep : engine_.get_endpoint_configs()) {
+        studio::library::EndpointSavedConfig sep;
+        sep.id = ep.id;
+        sep.name = ep.name;
+        sep.enabled = ep.enabled;
+        sep.is_bluetooth = ep.is_bluetooth;
+        sep.bluetooth_latency_ms = ep.bluetooth_latency_ms;
+        sep.user_offset_ms = ep.user_offset_ms;
+        sep.volume = ep.dsp.volume;
+        sep.muted = ep.dsp.muted;
+        sep.channel_mode = static_cast<int>(ep.dsp.channel_mode);
+        sep.clarity_preset = static_cast<int>(ep.dsp.clarity);
+        sep.bypass = ep.dsp.bypass;
+        sep.soft_limiter = ep.dsp.soft_limiter;
+        sc.endpoints.push_back(std::move(sep));
+      }
+
+      bool updated = false;
+      for (auto& existing_sc : s.scenes) {
+        if (existing_sc.id == sc.id) {
+          existing_sc = sc;
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) s.scenes.push_back(sc);
+      library_.update_settings(s);
+      return json_resp(200, "{\"ok\":true,\"id\":\"" + studio::library::json_escape(sc.id) +
+                                "\",\"name\":\"" + studio::library::json_escape(sc.name) + "\"}");
+    }
+
+    if (action == "apply") {
+      std::string id = body_json.get_str("id");
+      const studio::library::SpeakerScene* target = nullptr;
+      for (const auto& sc : s.scenes) {
+        if (sc.id == id) { target = &sc; break; }
+      }
+      if (!target) return json_error(404, "Speaker scene not found.");
+
+      engine_.set_follow_windows_default(target->follow_windows_default);
+      s.follow_windows_default = target->follow_windows_default;
+      if (!target->follow_windows_default && !target->primary_device_id.empty()) {
+        engine_.set_primary_device(target->primary_device_id);
+        s.primary_device_id = target->primary_device_id;
+      }
+
+      auto current_eps = engine_.get_endpoint_configs();
+      for (const auto& saved_ep : target->endpoints) {
+        studio::audio::OutputEndpointConfig cfg;
+        cfg.id = saved_ep.id;
+        cfg.name = saved_ep.name;
+        bool exists_now = false;
+        for (const auto& cur : current_eps) {
+          if (cur.id == saved_ep.id) {
+            cfg = cur;
+            exists_now = true;
+            break;
+          }
+        }
+        if (!exists_now) continue;
+        cfg.enabled = saved_ep.enabled;
+        cfg.bluetooth_latency_ms = saved_ep.bluetooth_latency_ms;
+        cfg.bt_latency_source = (saved_ep.bluetooth_latency_ms > 0.0) ? "user" : "none";
+        cfg.user_offset_ms = saved_ep.user_offset_ms;
+        cfg.dsp.volume = saved_ep.volume;
+        cfg.dsp.muted = saved_ep.muted;
+        cfg.dsp.channel_mode = static_cast<studio::audio::ChannelMode>(std::clamp(saved_ep.channel_mode, 0, 3));
+        cfg.dsp.clarity = static_cast<studio::audio::ClarityPreset>(std::clamp(saved_ep.clarity_preset, 0, 2));
+        cfg.dsp.bypass = saved_ep.bypass;
+        cfg.dsp.soft_limiter = saved_ep.soft_limiter;
+        engine_.upsert_endpoint_config(cfg);
+      }
+
+      s.endpoints = target->endpoints;
+      library_.update_settings(s);
+      if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
+      return json_resp(200, "{\"ok\":true,\"applied_scene\":\"" + studio::library::json_escape(target->name) + "\"}");
+    }
+
+    if (action == "delete") {
+      std::string id = body_json.get_str("id");
+      auto it = std::remove_if(s.scenes.begin(), s.scenes.end(),
+                               [&id](const studio::library::SpeakerScene& sc) { return sc.id == id; });
+      if (it == s.scenes.end()) return json_error(404, "Speaker scene not found.");
+      s.scenes.erase(it, s.scenes.end());
+      library_.update_settings(s);
+      return json_resp(200, "{\"ok\":true}");
+    }
+
+    return json_error(400, "Unsupported scene action.");
   }
 
   if (req.method == "POST" && req.path == "/api/routing/test-tone") {
@@ -1159,7 +1325,11 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     if (const auto* v = body_json.find("master_volume")) {
       bool muted = engine_.get_diagnostics().master_muted;
       if (const auto* m = body_json.find("master_muted")) muted = m->b;
-      engine_.set_master_volume(static_cast<float>(v->num), muted);
+      float clamped = static_cast<float>(std::clamp(v->num, 0.0, 1.5));
+      engine_.set_master_volume(clamped, muted);
+      auto s = library_.get_settings();
+      s.master_volume = clamped;
+      library_.update_settings(s);
     } else if (const auto* m = body_json.find("master_muted")) {
       engine_.set_master_volume(engine_.get_diagnostics().master_volume, m->b);
     }
@@ -1294,6 +1464,28 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     }
     os << "]}";
     return json_resp(200, os.str());
+  }
+
+  if (req.method == "POST" && req.path == "/api/library/pick-file") {
+#ifdef _WIN32
+    wchar_t file_buf[4096]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = nullptr;
+    ofn.lpstrFilter = L"Audio Files (*.wav;*.mp3;*.flac)\0*.wav;*.mp3;*.flac\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(file_buf) / sizeof(file_buf[0]));
+    ofn.lpstrTitle = L"Import Audio Track into LIN4CRE Audio Studio";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn)) {
+      std::string utf8_path = ytl::wide_to_utf8(file_buf);
+      return json_resp(200, "{\"ok\":true,\"cancelled\":false,\"file_path\":\"" +
+                                studio::library::json_escape(utf8_path) + "\"}");
+    }
+    return json_resp(200, "{\"ok\":true,\"cancelled\":true,\"file_path\":\"\"}");
+#else
+    return json_error(503, "Native file picker requires Windows desktop. Enter the audio file path directly.");
+#endif
   }
 
   if (req.method == "POST" && req.path == "/api/library/import") {

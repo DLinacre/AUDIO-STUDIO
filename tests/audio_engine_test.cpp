@@ -1069,6 +1069,49 @@ void test_pause_zero_underruns_and_primary_exclusivity() {
   assert(diag2.endpoints[0].underruns == 0);
 }
 
+void test_loopback_master_volume_and_mute() {
+  std::printf("[TEST] LoopbackMirror master volume trim & mute...\n");
+  AudioEngine engine;
+  engine.set_mode(EngineMode::LoopbackMirror);
+  AudioFormat fmt;
+  fmt.sample_rate = 48000;
+  fmt.channels = 2;
+  fmt.bits_per_sample = 32;
+  fmt.format = SampleFormat::Float32;
+
+  OutputEndpointConfig pri;
+  pri.id = "pri"; pri.name = "Primary"; pri.is_primary = true; pri.enabled = true; pri.is_connected = true;
+  OutputEndpointConfig mir;
+  mir.id = "mir"; mir.name = "Mirror"; mir.is_primary = false; mir.enabled = true; mir.is_connected = true;
+  mir.dsp.bypass = true; mir.dsp.soft_limiter = false;
+  engine.upsert_endpoint_config(pri);
+  engine.upsert_endpoint_config(mir);
+  engine.update_primary_capture_info("pri", "Primary", fmt, 10.0);
+
+  std::vector<float> cap(480 * 2, 0.5f);
+  std::vector<float> out(480 * 2, 0.0f);
+  bool silent = false;
+
+  engine.set_master_volume(0.5f, false);
+  for (int i = 0; i < 15; ++i) {
+    engine.push_loopback_audio(reinterpret_cast<const uint8_t*>(cap.data()), 480, fmt, false, static_cast<uint64_t>(i + 1) * 10000000ULL);
+    engine.pull_endpoint_audio("mir", 480, 0.01, reinterpret_cast<uint8_t*>(out.data()), fmt, &silent);
+  }
+  assert(!silent);
+  float peak_half = 0.0f;
+  for (float s : out) peak_half = std::max(peak_half, std::abs(s));
+  assert(peak_half > 0.20f && peak_half < 0.32f);  // 0.5 * 0.5 = 0.25
+
+  engine.set_master_volume(0.5f, true);
+  for (int i = 15; i < 30; ++i) {
+    engine.push_loopback_audio(reinterpret_cast<const uint8_t*>(cap.data()), 480, fmt, false, static_cast<uint64_t>(i + 1) * 10000000ULL);
+    engine.pull_endpoint_audio("mir", 480, 0.01, reinterpret_cast<uint8_t*>(out.data()), fmt, &silent);
+  }
+  float peak_muted = 0.0f;
+  for (float s : out) peak_muted = std::max(peak_muted, std::abs(s));
+  assert(peak_muted < 0.01f);
+}
+
 }  // namespace
 
 int main() {
@@ -1086,6 +1129,7 @@ int main() {
   test_independent_pitch_and_speed();
   test_calibration_timing_compensation_and_undo();
   test_pause_zero_underruns_and_primary_exclusivity();
+  test_loopback_master_volume_and_mute();
   std::printf("ALL AUDIO ENGINE TESTS PASSED!\n");
   return 0;
 }

@@ -24,7 +24,7 @@ echo "=== Cross-Compiling Windows x64 GUI Binary (dist/AudioStudio.exe) ==="
   src/copilot/copilot.cpp src/server/studio_server.cpp src/win/desktop_lyrics.cpp \
   src/main.cpp .build/win/app.res \
   -DNOMINMAX -Wl,--subsystem,windows \
-  -lole32 -luuid -lavrt -lwinmm -lwinhttp -lgdiplus -lgdi32 -luser32 -lws2_32 -ldwmapi -lshell32 -lsapi -lbthprops -lbcrypt \
+  -lole32 -luuid -lavrt -lwinmm -lwinhttp -lgdiplus -lgdi32 -luser32 -lws2_32 -ldwmapi -lshell32 -lcomdlg32 -lsapi -lbthprops -lbcrypt \
   -o dist/AudioStudio.exe
 
 echo "=== Verifying PE32+ x86-64 Windows GUI Header ==="
@@ -56,7 +56,7 @@ cp src/win/smtc.ps1 "$PKG_DIR/src/win/"
 cp src/win/bt_watcher.ps1 "$PKG_DIR/src/win/"
 cp scripts/verify_windows.ps1 "$PKG_DIR/scripts/"
 cp LICENSE THIRD_PARTY_LICENSES.md README.md VERSION RELEASE_CHANNEL "$PKG_DIR/"
-cp docs/WINDOWS_VERIFICATION.md docs/ARCHITECTURE_AUDIO_SYNC.md "$PKG_DIR/docs/"
+cp docs/WINDOWS_VERIFICATION.md docs/ARCHITECTURE_AUDIO_SYNC.md docs/ROADMAP.md "$PKG_DIR/docs/"
 
 cat > "$PKG_DIR/Launch Audio Studio.bat" <<'BAT'
 @echo off

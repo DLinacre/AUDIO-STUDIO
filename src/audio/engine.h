@@ -348,6 +348,8 @@ class AudioEngine {
   std::atomic<int> mode_atomic_{static_cast<int>(EngineMode::LoopbackMirror)};
   std::atomic<bool> paused_atomic_{false};
   std::atomic<bool> follow_windows_default_atomic_{true};
+  std::atomic<float> master_volume_atomic_{1.0f};
+  std::atomic<bool> master_muted_atomic_{false};
   std::atomic<uint32_t> engine_sr_atomic_{48000};
   std::atomic<bool> calibrating_atomic_{false};
   std::atomic<bool> mic_enabled_atomic_{false};

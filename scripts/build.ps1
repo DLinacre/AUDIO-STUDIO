@@ -41,7 +41,7 @@ $ErrorActionPreference = "Continue"
   src\copilot\copilot.cpp src\server\studio_server.cpp src\win\desktop_lyrics.cpp `
   src\main.cpp @ResArgs `
   -DNOMINMAX -mwindows -static -static-libgcc -static-libstdc++ `
-  -lole32 -luuid -lavrt -lwinmm -lwinhttp -lgdiplus -lgdi32 -luser32 -lws2_32 -ldwmapi -lshell32 -lsapi -lbthprops -lbcrypt `
+  -lole32 -luuid -lavrt -lwinmm -lwinhttp -lgdiplus -lgdi32 -luser32 -lws2_32 -ldwmapi -lshell32 -lcomdlg32 -lsapi -lbthprops -lbcrypt `
   -o dist\AudioStudio.exe
 $cxxExit = $LASTEXITCODE
 $ErrorActionPreference = "Stop"
@@ -70,7 +70,7 @@ Copy-Item "data\catalog.json" -Destination (Join-Path $PkgDir "data")
 Copy-Item "src\win\smtc.ps1" -Destination (Join-Path $PkgDir "src\win")
 Copy-Item "src\win\bt_watcher.ps1" -Destination (Join-Path $PkgDir "src\win")
 Copy-Item "scripts\verify_windows.ps1" -Destination (Join-Path $PkgDir "scripts")
-Copy-Item "docs\WINDOWS_VERIFICATION.md", "docs\ARCHITECTURE_AUDIO_SYNC.md" -Destination (Join-Path $PkgDir "docs")
+Copy-Item "docs\WINDOWS_VERIFICATION.md", "docs\ARCHITECTURE_AUDIO_SYNC.md", "docs\ROADMAP.md" -Destination (Join-Path $PkgDir "docs")
 Copy-Item "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md", "VERSION", "RELEASE_CHANNEL" -Destination $PkgDir
 
 $LaunchBat = @"

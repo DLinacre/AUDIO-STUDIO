@@ -1,7 +1,17 @@
 # Changelog
 
 All notable changes to **LIN4CRE Audio Studio** are documented in this file.
-Release channel remains `development` (`VERSION=1.0.0-dev`) until physical Windows 10/11 hardware verification (`W1–W7`) is completed.
+Release channel remains `development` (`VERSION=1.1.0-dev`) until physical Windows 10/11 hardware verification (`W1–W7`) is completed. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the path to `v2.0.0`.
+
+## [1.1.0-dev] - 2026-11-29 (Speaker Scenes, Master Trim & Studio Ergonomics)
+
+### Added
+- **Speaker Scenes / Room Presets (`src/library/library.{h,cpp}`, `src/server/studio_server.cpp`, `ui/`)**: Save, apply, and delete named multi-speaker presets (`GET/POST /api/scenes`) capturing enabled speakers, per-speaker volumes, offsets, channel modes, clip protection, and `Follow Windows Default`, accessible both in **Speakers & Sync** and the **Now Playing** right rail.
+- **Master Volume & Mute in Windows Audio Mirror (`src/audio/engine.{h,cpp}`)**: Applied lock-free `master_volume` and `master_muted` scaling in `LoopbackMirror` mode in addition to `StudioTransport`, with persistent master volume in `settings.json`.
+- **Per-Speaker Clip Protection (`soft_limiter`)**: Exposed the DSP soft limiter switch (`soft_limiter`) per speaker card, persisted across restarts and speaker scenes.
+- **Native Windows Audio File Picker (`POST /api/library/pick-file`)**: Added a **Browse...** button (`GetOpenFileNameW`) next to the audio file path input in **Music Library** for `.wav`, `.mp3`, and `.flac` files.
+- **Keyboard Shortcuts**: Added `Space` (play/pause), `M` (master mute), `← / →` (±5s seek), and `P` (engine pause/resume) in the Studio UI.
+- **Product Roadmap (`docs/ROADMAP.md`)**: Documented engineering milestones from `v1.1.0` through `v2.0.0`.
 
 ## [1.0.0-dev] - 2026-11-29 (Final Release Readiness Correction Pass)
 

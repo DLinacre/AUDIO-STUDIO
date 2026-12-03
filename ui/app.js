@@ -544,11 +544,82 @@ function renderEndpoints(endpoints) {
     ctrls.appendChild(mkSelect("Clarity EQ", [["0", "Off (Natural)"], ["1", "Light"], ["2", "Crisp"]], curClarity, e =>
       api("POST", "/api/routing/endpoint", { id: ep.id, clarity: Number(e.target.value), bypass: Number(e.target.value) === 0 }).catch(err => showToast(err.message, true))));
 
+    const limLbl = el("label", "switch-row");
+    const limChk = el("input");
+    limChk.type = "checkbox";
+    limChk.className = "switch";
+    limChk.checked = ep.soft_limiter !== false;
+    limChk.addEventListener("change", e =>
+      api("POST", "/api/routing/endpoint", { id: ep.id, soft_limiter: e.target.checked }).then(() => {
+        showToast(`${ep.name || ep.id}: Clip protection ${e.target.checked ? "enabled" : "disabled"}`);
+      }).catch(err => {
+        e.target.checked = !e.target.checked;
+        showToast(err.message, true);
+      }));
+    limLbl.appendChild(limChk);
+    limLbl.appendChild(el("span", "", "Clip Protection"));
+    ctrls.appendChild(limLbl);
+
     row.appendChild(top);
     row.appendChild(stats);
     row.appendChild(ctrls);
     wrap.appendChild(row);
   });
+}
+
+let lastSceneSig = "";
+function renderScenes(scenes) {
+  const list = Array.isArray(scenes) ? scenes : [];
+  const sig = list.map(sc => `${sc.id}:${sc.name}:${sc.endpoint_count}`).join("|");
+  if (sig === lastSceneSig) return;
+  lastSceneSig = sig;
+
+  const bar = document.getElementById("scenesBar");
+  const railWrap = document.getElementById("railScenesWrap");
+  const railList = document.getElementById("railScenesList");
+
+  const buildChips = (container, allowDelete) => {
+    if (!container) return;
+    container.textContent = "";
+    if (!list.length) {
+      if (allowDelete) container.appendChild(el("span", "hint", "No saved scenes yet. Configure your speakers above and save a scene."));
+      return;
+    }
+    list.forEach(sc => {
+      const chip = el("div", "scene-chip");
+      const applyBtn = el("button", "scene-chip-apply", sc.name);
+      applyBtn.type = "button";
+      applyBtn.title = `Apply speaker scene "${sc.name}"`;
+      applyBtn.addEventListener("click", () => {
+        api("POST", "/api/scenes", { action: "apply", id: sc.id }).then(() => {
+          showToast(`Applied speaker scene "${sc.name}"`);
+          lastEndpointSignature = "";
+          refreshState();
+        }).catch(handleApiErr);
+      });
+      chip.appendChild(applyBtn);
+      if (allowDelete) {
+        const delBtn = el("button", "scene-chip-del", "×");
+        delBtn.type = "button";
+        delBtn.title = `Delete scene "${sc.name}"`;
+        delBtn.addEventListener("click", () => {
+          api("POST", "/api/scenes", { action: "delete", id: sc.id }).then(() => {
+            showToast(`Deleted scene "${sc.name}"`);
+            lastSceneSig = "";
+            refreshState();
+          }).catch(handleApiErr);
+        });
+        chip.appendChild(delBtn);
+      }
+      container.appendChild(chip);
+    });
+  };
+
+  buildChips(bar, true);
+  if (railWrap && railList) {
+    railWrap.classList.toggle("hidden", list.length === 0);
+    buildChips(railList, false);
+  }
 }
 
 function renderDiagnosticsTable(endpoints) {
@@ -783,9 +854,10 @@ async function refreshState() {
     drawBars("sidebarSpectrumCanvas", s.spectrum, 16);
     renderDiagnosticsTable(s.endpoints);
     renderRailDevices(s.endpoints, lastDevices, s);
+    renderScenes(s.scenes);
     renderUpdateStatus(s.update, s.settings);
 
-    const epSig = s.endpoints.map(e => `${e.id}:${e.state}:${e.enabled}:${e.is_primary}:${e.is_bluetooth}:${e.volume}:${e.channel_mode}:${e.clarity}`).join("|");
+    const epSig = s.endpoints.map(e => `${e.id}:${e.state}:${e.enabled}:${e.is_primary}:${e.is_bluetooth}:${e.volume}:${e.channel_mode}:${e.clarity}:${e.soft_limiter !== false}`).join("|");
     const routingWrap = document.getElementById("endpointsContainer");
     if (epSig !== lastEndpointSignature && !routingWrap.contains(document.activeElement)) {
       lastEndpointSignature = epSig;
@@ -1189,6 +1261,35 @@ document.getElementById("recStartBtn").addEventListener("click", () =>
 document.getElementById("recStopBtn").addEventListener("click", () =>
   api("POST", "/api/karaoke/record", { action: "stop" }).then(() => showToast("Recording saved.")).catch(e => showToast(e.message, true)));
 
+const saveSceneBtn = document.getElementById("saveSceneBtn");
+if (saveSceneBtn) {
+  saveSceneBtn.addEventListener("click", () => {
+    const inp = document.getElementById("sceneNameInput");
+    const name = inp ? inp.value.trim() : "";
+    if (!name) return showToast("Enter a scene name first.", true);
+    api("POST", "/api/scenes", { action: "save", name }).then(res => {
+      if (inp) inp.value = "";
+      lastSceneSig = "";
+      showToast(`Saved speaker scene "${res.name || name}"`);
+      refreshState();
+    }).catch(handleApiErr);
+  });
+}
+
+const importBrowseBtn = document.getElementById("importBrowseBtn");
+if (importBrowseBtn) {
+  importBrowseBtn.addEventListener("click", async () => {
+    try {
+      const res = await api("POST", "/api/library/pick-file", {});
+      if (!res.cancelled && res.file_path) {
+        document.getElementById("importPathInput").value = res.file_path;
+      }
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  });
+}
+
 document.getElementById("importBtn").addEventListener("click", async () => {
   try {
     const res = await api("POST", "/api/library/import", {
@@ -1310,7 +1411,7 @@ refreshCopilotStatus();
 
 function renderUpdateStatus(upd, settings) {
   if (!upd) return;
-  const ver = upd.current_version || "1.0.0-dev";
+  const ver = upd.current_version || "1.1.0-dev";
   const chan = upd.current_channel || "development";
   const verTag = document.getElementById("sidebarVersionTag");
   const badge = document.getElementById("updateVersionBadge");
@@ -1433,6 +1534,35 @@ if (cancelUpdateBtn) {
       .then(() => showToast("Update preference saved."))
       .catch(err => { e.target.checked = !e.target.checked; handleApiErr(err); });
   });
+});
+
+document.addEventListener("keydown", e => {
+  const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) {
+    return;
+  }
+  if (!lastState) return;
+  if (e.code === "Space") {
+    if (lastState.instrumental_loaded) {
+      e.preventDefault();
+      api("POST", "/api/transport/control", { playing: !lastState.transport_playing })
+        .then(refreshState).catch(handleApiErr);
+    }
+  } else if (e.key === "m" || e.key === "M") {
+    e.preventDefault();
+    api("POST", "/api/transport/control", { master_muted: !lastState.master_muted })
+      .then(refreshState).catch(handleApiErr);
+  } else if (e.key === "p" || e.key === "P") {
+    e.preventDefault();
+    api("POST", "/api/routing/mode", { paused: !lastState.paused })
+      .then(refreshState).catch(handleApiErr);
+  } else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && lastState.instrumental_loaded && lastState.transport_duration_ms > 0) {
+    e.preventDefault();
+    const delta = e.key === "ArrowRight" ? 5000 : -5000;
+    const target = Math.max(0, Math.min(lastState.transport_duration_ms, (lastState.transport_pos_ms || 0) + delta));
+    api("POST", "/api/transport/control", { seek_ms: target })
+      .then(refreshState).catch(handleApiErr);
+  }
 });
 
 refreshState();
