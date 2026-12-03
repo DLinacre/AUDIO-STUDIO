@@ -662,6 +662,7 @@ async function refreshState() {
     drawBars("sidebarSpectrumCanvas", s.spectrum, 16);
     renderDiagnosticsTable(s.endpoints);
     renderRailDevices(s.endpoints, lastDevices, s);
+    renderUpdateStatus(s.update, s.settings);
 
     // Re-render full routing rows only when endpoint list/states/primary changed AND user isn't typing inside it
     const epSig = s.endpoints.map(e => `${e.id}:${e.state}:${e.enabled}:${e.is_primary}:${e.is_bluetooth}`).join("|");
@@ -1179,6 +1180,136 @@ function refreshCopilotStatus() {
   });
 }
 refreshCopilotStatus();
+
+function renderUpdateStatus(upd, settings) {
+  if (!upd) return;
+  const ver = upd.current_version || "1.0.0-dev";
+  const chan = upd.current_channel || "development";
+  const verTag = document.getElementById("sidebarVersionTag");
+  const badge = document.getElementById("updateVersionBadge");
+  const msgEl = document.getElementById("updateStatusMsg");
+  const metaEl = document.getElementById("updateMetaLine");
+  const progWrap = document.getElementById("updateProgressWrap");
+  const progFill = document.getElementById("updateProgressFill");
+  const progPct = document.getElementById("updateProgressPct");
+  const checkBtn = document.getElementById("checkUpdatesBtn");
+  const instBtn = document.getElementById("installUpdateBtn");
+  const cancelBtn = document.getElementById("cancelUpdateBtn");
+  const notesLink = document.getElementById("updateReleaseNotesLink");
+  const hdrBtn = document.getElementById("headerUpdateBtn");
+
+  if (verTag) verTag.textContent = `v${ver}`;
+  if (badge) badge.textContent = `v${ver}`;
+  if (msgEl) {
+    msgEl.textContent = upd.last_error
+      ? `Update notice: ${upd.last_error}`
+      : (upd.message || "Ready to check GitHub Releases for SHA-256 verified updates.");
+  }
+  if (metaEl) {
+    const shaShort = upd.latest_sha256 ? `${upd.latest_sha256.slice(0, 16)}…` : "--";
+    metaEl.textContent = `Channel: ${chan} · Latest: ${upd.latest_tag || "--"} · SHA-256: ${shaShort}`;
+  }
+  if (notesLink && upd.release_notes_url) {
+    notesLink.href = upd.release_notes_url;
+  }
+
+  const busy = !!upd.busy;
+  const isDownloading = upd.state === "downloading" || upd.state === "verifying";
+  if (progWrap) progWrap.classList.toggle("hidden", !isDownloading);
+  if (progFill) progFill.style.width = `${Math.max(0, Math.min(100, Number(upd.progress_percent || 0)))}%`;
+  if (progPct) progPct.textContent = `${Number(upd.progress_percent || 0)}%`;
+
+  if (checkBtn) checkBtn.disabled = busy;
+  if (instBtn) {
+    instBtn.classList.toggle("hidden", !upd.update_available || busy);
+    if (upd.latest_tag) instBtn.textContent = `Download & Install ${upd.latest_tag}`;
+  }
+  if (cancelBtn) cancelBtn.classList.toggle("hidden", !(busy && isDownloading));
+
+  if (hdrBtn) {
+    if (upd.update_available) {
+      hdrBtn.classList.remove("hidden");
+      hdrBtn.textContent = upd.busy ? `Updating ${upd.progress_percent || 0}%` : `Update ${upd.latest_tag || "Available"}`;
+    } else {
+      hdrBtn.classList.add("hidden");
+    }
+  }
+
+  if (settings) {
+    const ac = document.getElementById("autoCheckUpdatesChk");
+    const ai = document.getElementById("autoInstallUpdatesChk");
+    const ip = document.getElementById("includePrereleaseChk");
+    if (ac && document.activeElement !== ac && settings.auto_check_updates !== undefined) {
+      ac.checked = !!settings.auto_check_updates;
+    }
+    if (ai && document.activeElement !== ai && settings.auto_install_updates !== undefined) {
+      ai.checked = !!settings.auto_install_updates;
+    }
+    if (ip && document.activeElement !== ip && settings.include_prerelease_updates !== undefined) {
+      ip.checked = !!settings.include_prerelease_updates;
+    }
+  }
+}
+
+const hdrUpdateBtn = document.getElementById("headerUpdateBtn");
+if (hdrUpdateBtn) {
+  hdrUpdateBtn.addEventListener("click", () => {
+    const diagNav = document.querySelector('.nav-btn[data-tab="diagnostics"]');
+    if (diagNav) diagNav.click();
+  });
+}
+
+const checkUpdatesBtn = document.getElementById("checkUpdatesBtn");
+if (checkUpdatesBtn) {
+  checkUpdatesBtn.addEventListener("click", () => {
+    api("POST", "/api/updates/check", {})
+      .then(d => {
+        renderUpdateStatus(d.update);
+        showToast("Checking GitHub Releases for verified updates...");
+      })
+      .catch(handleApiErr);
+  });
+}
+
+const installUpdateBtn = document.getElementById("installUpdateBtn");
+if (installUpdateBtn) {
+  installUpdateBtn.addEventListener("click", () => {
+    api("POST", "/api/updates/install", {})
+      .then(d => {
+        renderUpdateStatus(d.update);
+        showToast("Downloading and verifying SHA-256 of installer...");
+      })
+      .catch(handleApiErr);
+  });
+}
+
+const cancelUpdateBtn = document.getElementById("cancelUpdateBtn");
+if (cancelUpdateBtn) {
+  cancelUpdateBtn.addEventListener("click", () => {
+    api("POST", "/api/updates/cancel", {})
+      .then(d => {
+        renderUpdateStatus(d.update);
+        showToast("Cancelling update download...");
+      })
+      .catch(handleApiErr);
+  });
+}
+
+[
+  ["autoCheckUpdatesChk", "auto_check_updates"],
+  ["autoInstallUpdatesChk", "auto_install_updates"],
+  ["includePrereleaseChk", "include_prerelease_updates"]
+].forEach(([elId, key]) => {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  el.addEventListener("change", e => {
+    const payload = {};
+    payload[key] = e.target.checked;
+    api("POST", "/api/settings", payload)
+      .then(() => showToast("Update preference saved."))
+      .catch(err => { e.target.checked = !e.target.checked; handleApiErr(err); });
+  });
+});
 
 refreshState();
 scanDevices(false);

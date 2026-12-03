@@ -71,19 +71,50 @@ jobs:
             $env:PATH = $savedPath
           }
 
-      - name: Generate Release SHA256SUMS.txt
+      - name: Generate Release SHA256SUMS.txt & version.json
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $setupHash = (Get-FileHash ".\dist\LIN4CRE-AudioStudio-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $zipHash = (Get-FileHash ".\dist\LIN4CRE-AudioStudio-win64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $exeHash = (Get-FileHash ".\dist\AudioStudio.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v', 'V')
+          $isPre = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.prerelease }}" -eq "true" } else { $tag -match "-" }
+          $channel = if ($isPre) { "development" } else { "stable" }
+          $setupPath = ".\dist\LIN4CRE-AudioStudio-Setup.exe"
+          $zipPath = ".\dist\LIN4CRE-AudioStudio-win64.zip"
+          $exePath = ".\dist\AudioStudio.exe"
+          $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupSize = (Get-Item $setupPath).Length
+          $zipSize = (Get-Item $zipPath).Length
+
           @(
             "$setupHash  LIN4CRE-AudioStudio-Setup.exe"
             "$zipHash  LIN4CRE-AudioStudio-win64.zip"
             "$exeHash  AudioStudio.exe"
           ) | Set-Content -Path ".\dist\SHA256SUMS.txt" -Encoding ascii
           Get-Content ".\dist\SHA256SUMS.txt"
+
+          $versionObj = [ordered]@{
+            schema_version       = 1
+            repository           = "${{ github.repository }}"
+            tag                  = $tag
+            version              = $ver
+            channel              = $channel
+            architecture         = "x64"
+            installer_asset      = "LIN4CRE-AudioStudio-Setup.exe"
+            installer_url        = "https://github.com/${{ github.repository }}/releases/download/$tag/LIN4CRE-AudioStudio-Setup.exe"
+            installer_sha256     = $setupHash
+            installer_size_bytes = $setupSize
+            zip_asset            = "LIN4CRE-AudioStudio-win64.zip"
+            zip_url              = "https://github.com/${{ github.repository }}/releases/download/$tag/LIN4CRE-AudioStudio-win64.zip"
+            zip_sha256           = $zipHash
+            zip_size_bytes       = $zipSize
+            release_notes_url    = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+            published_at_utc     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          }
+          $versionObj | ConvertTo-Json -Depth 4 | Set-Content -Path ".\dist\version.json" -Encoding utf8
+          Get-Content ".\dist\version.json"
 
       - name: Publish GitHub Release & Verify Assets
         shell: pwsh
@@ -101,6 +132,7 @@ jobs:
             "- **``LIN4CRE-AudioStudio-Setup.exe``** *(Recommended)*: Guided Windows 10/11 (x64) installer that installs ``AudioStudio.exe`` (statically linked, zero extra DLLs required) along with all UI, script, and data assets, Start Menu/Desktop shortcuts, and a clean uninstaller."
             "- **``LIN4CRE-AudioStudio-win64.zip``**: Standalone portable Windows 10/11 (x64) ZIP archive (extract the full folder before running)."
             "- **``SHA256SUMS.txt``**: SHA-256 checksums for ``LIN4CRE-AudioStudio-Setup.exe``, ``LIN4CRE-AudioStudio-win64.zip``, and ``AudioStudio.exe``."
+            "- **``version.json``**: Signed-checksum release metadata used by the in-app SHA-256 auto-updater."
             ""
             "### Verification Status"
             "- Static UCRT64 build (zero MinGW runtime DLL dependencies), Inno Setup installer silent-install test, and ``AudioStudio.exe --verify-windows`` on clean Windows PATH: **PASS**"
@@ -112,7 +144,7 @@ jobs:
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag ".\dist\LIN4CRE-AudioStudio-Setup.exe" ".\dist\LIN4CRE-AudioStudio-win64.zip" ".\dist\SHA256SUMS.txt" --clobber
+            gh release upload $tag ".\dist\LIN4CRE-AudioStudio-Setup.exe" ".\dist\LIN4CRE-AudioStudio-win64.zip" ".\dist\SHA256SUMS.txt" ".\dist\version.json" --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
             gh release edit $tag --title "LIN4CRE Audio Studio $tag (Windows x64 Pre-Release)" --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
@@ -122,6 +154,7 @@ jobs:
               ".\dist\LIN4CRE-AudioStudio-Setup.exe",
               ".\dist\LIN4CRE-AudioStudio-win64.zip",
               ".\dist\SHA256SUMS.txt",
+              ".\dist\version.json",
               "--target", $sha,
               "--title", "LIN4CRE Audio Studio $tag (Windows x64 Pre-Release)",
               "--notes-file", $notesFile
@@ -131,22 +164,29 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
           }
 
-          # Verify live release download URLs, checksums, and installed execution
+          # Verify live release download URLs, checksums, version.json, and installed execution
           $verifyDir = Join-Path $env:RUNNER_TEMP "release_verify"
           New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
           $setupUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/LIN4CRE-AudioStudio-Setup.exe"
           $zipUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/LIN4CRE-AudioStudio-win64.zip"
           $sumUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/SHA256SUMS.txt"
+          $verUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/version.json"
           $dlSetup = Join-Path $verifyDir "LIN4CRE-AudioStudio-Setup.exe"
           $dlZip = Join-Path $verifyDir "LIN4CRE-AudioStudio-win64.zip"
           $dlSum = Join-Path $verifyDir "SHA256SUMS.txt"
+          $dlVer = Join-Path $verifyDir "version.json"
           Invoke-WebRequest -Uri $setupUrl -OutFile $dlSetup
           Invoke-WebRequest -Uri $zipUrl -OutFile $dlZip
           Invoke-WebRequest -Uri $sumUrl -OutFile $dlSum
+          Invoke-WebRequest -Uri $verUrl -OutFile $dlVer
 
           $sumText = Get-Content $dlSum -Raw
           $dlSetupHash = (Get-FileHash $dlSetup -Algorithm SHA256).Hash.ToLowerInvariant()
           $dlZipHash = (Get-FileHash $dlZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $dlVerJson = Get-Content $dlVer -Raw | ConvertFrom-Json
+          if ($dlVerJson.installer_sha256 -ne $dlSetupHash -or $dlVerJson.installer_size_bytes -ne (Get-Item $dlSetup).Length) {
+            throw "Live version.json does not match downloaded Setup.exe!"
+          }
           if ($sumText -notmatch "$dlSetupHash\s+LIN4CRE-AudioStudio-Setup\.exe") {
             throw "Downloaded Setup hash $dlSetupHash does not match SHA256SUMS.txt!"
           }

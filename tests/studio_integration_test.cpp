@@ -1,5 +1,6 @@
 #include "../src/audio/engine.h"
 #include "../src/copilot/copilot.h"
+#include "../src/core/updater.h"
 #include "../src/karaoke/vocal_processor.h"
 #include "../src/library/library.h"
 #include "../src/server/studio_server.h"
@@ -554,6 +555,130 @@ void test_copilot_local_backends_and_security(const std::string& tmp_dir) {
   CHECK(fail_srv.handle_http_request(fail_api).status == 403);
 }
 
+void test_updater_manifest_sha256_and_routes(const std::string& tmp_dir) {
+  std::cout << "[Test] Updater SemVer, SHA-256, Manifest Validation & Routes...\n";
+  // 1. SemVer + prerelease precedence
+  studio::updater::StudioVersion v_dev{}, v_rel{}, v_next_dev{};
+  CHECK(studio::updater::parse_studio_version("v1.0.0-dev", v_dev));
+  CHECK(studio::updater::parse_studio_version("1.0.0", v_rel));
+  CHECK(studio::updater::parse_studio_version("1.0.1-dev", v_next_dev));
+  CHECK(studio::updater::compare_studio_versions(v_rel, v_dev) > 0);
+  CHECK(studio::updater::compare_studio_versions(v_next_dev, v_rel) > 0);
+  CHECK(studio::updater::compare_studio_versions(v_dev, v_dev) == 0);
+
+  studio::updater::StudioVersion bad_v{};
+  CHECK(!studio::updater::parse_studio_version("", bad_v));
+  CHECK(!studio::updater::parse_studio_version("01.0.0", bad_v));
+  CHECK(!studio::updater::parse_studio_version("1.0", bad_v));
+  CHECK(!studio::updater::parse_studio_version("1.0.0-", bad_v));
+
+  // 2. Standard FIPS 180-4 SHA-256 test vectors
+  CHECK(studio::updater::sha256_bytes_hex(nullptr, 0) ==
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  const uint8_t abc[] = {'a', 'b', 'c'};
+  CHECK(studio::updater::sha256_bytes_hex(abc, 3) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+  std::string sample_file = tmp_dir + "/sha_sample.bin";
+  {
+    std::ofstream f(sample_file, std::ios::binary | std::ios::trunc);
+    f.write("abc", 3);
+  }
+  std::string fhex;
+  uint64_t fbytes = 0;
+  CHECK(studio::updater::sha256_file_hex(sample_file, fhex, &fbytes));
+  CHECK(fbytes == 3);
+  CHECK(fhex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+  // 3. Strict version.json manifest validation
+  const std::string valid_manifest = R"({
+    "schema_version": 1,
+    "repository": "DLinacre/AUDIO-STUDIO",
+    "tag": "v1.0.1",
+    "version": "1.0.1",
+    "channel": "stable",
+    "architecture": "x64",
+    "installer_asset": "LIN4CRE-AudioStudio-Setup.exe",
+    "installer_url": "https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.1/LIN4CRE-AudioStudio-Setup.exe",
+    "installer_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "installer_size_bytes": 3102613,
+    "release_notes_url": "https://github.com/DLinacre/AUDIO-STUDIO/releases/tag/v1.0.1"
+  })";
+  studio::updater::StudioReleaseManifest parsed{};
+  std::string merr;
+  CHECK(studio::updater::parse_studio_release_manifest(valid_manifest, parsed, &merr));
+  CHECK(parsed.version == "1.0.1");
+  CHECK(parsed.installer_size_bytes == 3102613ULL);
+
+  // Reject tampered URL, missing hash, or zero size
+  const std::string bad_url_manifest = R"({
+    "schema_version": 1,
+    "repository": "DLinacre/AUDIO-STUDIO",
+    "tag": "v1.0.1",
+    "version": "1.0.1",
+    "channel": "stable",
+    "architecture": "x64",
+    "installer_asset": "LIN4CRE-AudioStudio-Setup.exe",
+    "installer_url": "https://evil.example.com/LIN4CRE-AudioStudio-Setup.exe",
+    "installer_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "installer_size_bytes": 3102613
+  })";
+  CHECK(!studio::updater::parse_studio_release_manifest(bad_url_manifest, parsed, &merr));
+
+  const std::string bad_hash_manifest = R"({
+    "schema_version": 1,
+    "repository": "DLinacre/AUDIO-STUDIO",
+    "tag": "v1.0.1",
+    "version": "1.0.1",
+    "channel": "stable",
+    "architecture": "x64",
+    "installer_asset": "LIN4CRE-AudioStudio-Setup.exe",
+    "installer_url": "https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.1/LIN4CRE-AudioStudio-Setup.exe",
+    "installer_sha256": "unreadable",
+    "installer_size_bytes": 3102613
+  })";
+  CHECK(!studio::updater::parse_studio_release_manifest(bad_hash_manifest, parsed, &merr));
+
+  // 4. Releases API selector
+  const std::string rel_arr = R"([
+    {"tag_name":"v1.1.0-dev","draft":true,"prerelease":true,"assets":[{"name":"version.json","browser_download_url":"https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.1.0-dev/version.json"}]},
+    {"tag_name":"v1.0.1-dev","draft":false,"prerelease":true,"assets":[{"name":"version.json","browser_download_url":"https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.1-dev/version.json"}]},
+    {"tag_name":"v1.0.0","draft":false,"prerelease":false,"assets":[{"name":"version.json","browser_download_url":"https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.0.0/version.json"}]}
+  ])";
+  std::string picked_url, picked_tag;
+  CHECK(studio::updater::pick_latest_release_version_json_url(rel_arr, true, picked_url, picked_tag));
+  CHECK(picked_tag == "v1.0.1-dev");
+  CHECK(studio::updater::pick_latest_release_version_json_url(rel_arr, false, picked_url, picked_tag));
+  CHECK(picked_tag == "v1.0.0");
+
+  // 5. UpdateManager & /api/updates routes + settings persistence
+  studio::audio::AudioEngine engine;
+  studio::library::MusicLibrary lib(tmp_dir + "/upd_lib");
+  lib.load();
+  studio::updater::UpdateManager mgr("1.0.0-dev", "development", tmp_dir);
+
+  studio::server::DesktopLyricsBridge bridge;
+  bridge.get_update_status_json = [&mgr]() { return mgr.status_json(); };
+  bridge.trigger_update_check = [&mgr]() { return mgr.check_now(false); };
+  bridge.trigger_update_install = [&mgr]() { return mgr.download_and_install(); };
+  bridge.trigger_update_cancel = [&mgr]() { mgr.cancel(); };
+
+  studio::server::StudioServer srv(engine, lib, fs::current_path().string() + "/ui", bridge);
+  std::string host = "127.0.0.1:45000";
+  auto upd_get = srv.handle_http_request({"GET", "/api/updates", "", {{"host", host}, {"x-studio-token", srv.token()}}, ""});
+  CHECK(upd_get.status == 200);
+  CHECK(upd_get.body.find("\"support_url\":\"https://www.paypal.me/dlinacre16\"") != std::string::npos);
+
+  auto upd_set = srv.handle_http_request({"POST", "/api/settings", "", {{"host", host}, {"x-studio-token", srv.token()}},
+                                          R"({"auto_check_updates":false,"auto_install_updates":false})"});
+  CHECK(upd_set.status == 200);
+  CHECK(!lib.get_settings().auto_check_updates);
+  CHECK(!lib.get_settings().auto_install_updates);
+
+  auto upd_inst = srv.handle_http_request({"POST", "/api/updates/install", "", {{"host", host}, {"x-studio-token", srv.token()}}, ""});
+  CHECK(upd_inst.status == 409);
+}
+
 }  // namespace
 
 int main() {
@@ -567,6 +692,7 @@ int main() {
   test_server_security_and_api(tmp_dir);
   test_desktop_lyrics_smtc_timing(tmp_dir);
   test_copilot_local_backends_and_security(tmp_dir);
+  test_updater_manifest_sha256_and_routes(tmp_dir);
 
   fs::remove_all(tmp_dir, ec);
   if (g_failures > 0) {

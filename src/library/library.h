@@ -88,6 +88,11 @@ struct StudioSettings {
   std::string whisper_exe_path;
   std::string whisper_model_path;
 
+  // Auto-updater settings
+  bool auto_check_updates = true;
+  bool auto_install_updates = true;
+  bool include_prerelease_updates = true;
+
   std::vector<EndpointSavedConfig> endpoints;
 };
 

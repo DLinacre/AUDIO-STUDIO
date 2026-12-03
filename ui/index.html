@@ -44,6 +44,8 @@
         </label>
         <button class="btn btn-ghost btn-sm" id="masterMuteBtn">Mute</button>
         <button class="btn btn-primary btn-sm" id="enginePauseBtn">Pause Engine</button>
+        <button class="btn btn-update btn-sm hidden" id="headerUpdateBtn" type="button">Update Available</button>
+        <a class="btn btn-support btn-sm" id="headerSupportLink" href="https://www.paypal.me/dlinacre16" target="_blank" rel="noopener" title="Free forever · paypal.me/dlinacre16">&#9829; Show Support</a>
         <div class="clock-box">
           <div class="clock-time mono" id="liveClockTime">--:--:--</div>
           <div class="clock-date" id="liveClockDate">---</div>
@@ -93,6 +95,7 @@
             </div>
             <div class="brand-title">LIN4CRE</div>
             <div class="brand-sub">Audio Studio</div>
+            <div class="brand-sub mono" id="sidebarVersionTag" style="margin-top:2px;">v1.0.0-dev</div>
           </div>
           <canvas id="sidebarSpectrumCanvas" width="200" height="72" aria-label="Live audio spectrum"></canvas>
         </div>
@@ -558,6 +561,47 @@
 
         <!-- 7. DIAGNOSTICS & SETTINGS -->
         <section class="tab-panel" id="tab-diagnostics">
+          <div class="grid-2" style="margin-bottom:14px;">
+            <div class="card" id="updatesCard">
+              <div class="card-head">
+                <h2>App Updates &amp; Auto-Install</h2>
+                <span class="badge mono" id="updateVersionBadge">v1.0.0-dev</span>
+              </div>
+              <p class="hint" id="updateStatusMsg">Ready to check GitHub Releases for SHA-256 verified updates.</p>
+              <div class="update-meta mono" id="updateMetaLine">Channel: development &bull; Latest: -- &bull; SHA-256: --</div>
+              <div class="update-progress-wrap hidden" id="updateProgressWrap">
+                <div class="update-progress-bar"><div class="update-progress-fill" id="updateProgressFill" style="width:0%;"></div></div>
+                <span class="mono" id="updateProgressPct">0%</span>
+              </div>
+              <div class="stack compact-stack" style="margin:10px 0;">
+                <label class="toggle"><input type="checkbox" id="autoCheckUpdatesChk" checked /> Check for updates automatically on startup</label>
+                <label class="toggle"><input type="checkbox" id="autoInstallUpdatesChk" checked /> Auto-install verified updates (checks exact SHA-256 &amp; size from version.json)</label>
+                <label class="toggle"><input type="checkbox" id="includePrereleaseChk" checked /> Include pre-release (<code>-dev</code>) builds</label>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-ghost btn-sm" id="checkUpdatesBtn" type="button">Check for Updates</button>
+                <button class="btn btn-primary btn-sm hidden" id="installUpdateBtn" type="button">Download &amp; Install Update</button>
+                <button class="btn btn-danger btn-sm hidden" id="cancelUpdateBtn" type="button">Cancel</button>
+                <a class="btn btn-ghost btn-sm" id="updateReleaseNotesLink" href="https://github.com/DLinacre/AUDIO-STUDIO/releases" target="_blank" rel="noopener">Release Notes</a>
+              </div>
+            </div>
+
+            <div class="card support-card" id="supportCard">
+              <div class="card-head">
+                <h2>&#9829; LIN4CRE Audio Studio is Free</h2>
+                <span class="badge">Tips Welcome</span>
+              </div>
+              <p class="hint">
+                No ads, no paid tier, no account, and nothing locked behind a payment. Multi-speaker ASRC sync, desktop wallpaper lyrics, karaoke pitch &amp; stem tools, and the verified auto-updater are free for good.
+              </p>
+              <div class="btn-row" style="margin-top:12px;">
+                <a class="btn btn-support" href="https://www.paypal.me/dlinacre16" target="_blank" rel="noopener">&#9829; Show Support on PayPal</a>
+                <a class="btn btn-ghost btn-sm" href="https://lin4cre-audio-studio.vercel.app" target="_blank" rel="noopener">Setup Site</a>
+              </div>
+              <p class="hint mono" style="margin-top:10px;">paypal.me/dlinacre16 &bull; opens PayPal in your browser &bull; Audio Studio never sees or stores payment details</p>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-head">
               <h2>Live Hardware &amp; Clock Diagnostics</h2>

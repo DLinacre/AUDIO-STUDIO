@@ -308,11 +308,33 @@ assert(!window.document.getElementById("recordingDropWarning").classList.contain
 assert(!window.document.getElementById("calApplyBtn").disabled);
 assert(!window.document.getElementById("calUndoBtn").disabled);
 
-// 9. Exercise scan button, diagnostic export, copilot ask, whisper save
+// 9. Verify ♥ Show Support link and Auto-Updater UI controls
+const supportLink = window.document.getElementById("headerSupportLink");
+assert(supportLink && supportLink.getAttribute("href") === "https://www.paypal.me/dlinacre16", "Header Show Support link missing");
+const hdrUpdateBtn = window.document.getElementById("headerUpdateBtn");
+assert(hdrUpdateBtn && hdrUpdateBtn.classList.contains("hidden"), "Header update button should start hidden");
+
+currentStatePayload.update = {
+  current_version: "1.0.0-dev",
+  current_channel: "development",
+  state: "update_available",
+  update_available: true,
+  busy: false,
+  latest_tag: "v1.0.1",
+  latest_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  progress_percent: 0,
+  message: "Update v1.0.1 is available."
+};
+await window.refreshState();
+assert(!hdrUpdateBtn.classList.contains("hidden"), "Header update button must appear when update_available=true");
+assert(!window.document.getElementById("installUpdateBtn").classList.contains("hidden"), "Install Update button must appear");
+
+// 10. Exercise scan button, diagnostic export, copilot ask, whisper save, update check
 window.document.getElementById("scanDevicesBtn").click();
 window.document.getElementById("exportDiagBtn").click();
 window.document.getElementById("copilotAskBtn").click();
 window.document.getElementById("whisperSaveBtn").click();
+window.document.getElementById("checkUpdatesBtn").click();
 await wait(50);
 
 assert.equal(errors.length, 0, `Errors detected during UI smoke test:\n${errors.join("\n")}`);

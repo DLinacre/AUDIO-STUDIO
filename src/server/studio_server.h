@@ -29,6 +29,10 @@ struct DesktopLyricsBridge {
   std::function<void()> refresh_audio_endpoints;
   std::function<std::vector<studio::audio::DeviceDescriptor>()> enumerate_devices;
   std::function<studio::audio::BluetoothSnapshot()> get_bluetooth_snapshot;
+  std::function<std::string()> get_update_status_json;
+  std::function<bool()> trigger_update_check;
+  std::function<bool()> trigger_update_install;
+  std::function<void()> trigger_update_cancel;
   // Optional CSPRNG hook for deterministic failure testing; defaults to OS CSPRNG.
   std::function<bool(uint8_t*, size_t, std::string*)> os_random_bytes;
 };

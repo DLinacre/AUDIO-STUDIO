@@ -19,10 +19,10 @@ g++ -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
   -o .build/core_test
 .build/core_test
 
-echo "=== [3/3] Priority 3 & 4: Karaoke, Library, Security & Copilot Integration Tests (ASan + UBSan) ==="
+echo "=== [3/3] Priority 3 & 4: Karaoke, Library, Security, Updater & Copilot Integration Tests (ASan + UBSan) ==="
 g++ -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
   src/audio/formats.cpp src/audio/dsp.cpp src/audio/engine.cpp src/audio/bluetooth_discovery.cpp \
-  src/core/core.cc src/karaoke/vocal_processor.cpp src/library/library.cpp \
+  src/core/core.cc src/core/updater.cpp src/karaoke/vocal_processor.cpp src/library/library.cpp \
   src/copilot/copilot.cpp src/server/studio_server.cpp src/win/desktop_lyrics.cpp \
   tests/studio_integration_test.cpp \
   -lpthread -o .build/studio_integration_test
