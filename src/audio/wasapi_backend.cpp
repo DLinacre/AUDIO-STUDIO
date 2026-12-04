@@ -811,11 +811,12 @@ struct WasapiBackend::Impl {
           last_rx_qpc = now_qpc;
         } else if (now_qpc > last_rx_qpc + 25000000ULL && fmt.sample_rate > 0) {
           // Fallback silence pacing if driver stalls loopback packets when idle
-          uint64_t dt_ns = std::min<uint64_t>(now_qpc - last_rx_qpc, 20000000ULL);
+          uint64_t dt_ns = std::min<uint64_t>(now_qpc - last_rx_qpc, 50000000ULL);
           size_t sil_frames = std::max<size_t>(
               1, static_cast<size_t>((dt_ns * fmt.sample_rate) / 1000000000ULL));
           engine.push_loopback_audio(nullptr, sil_frames, fmt, true, now_qpc);
-          last_rx_qpc = now_qpc;
+          last_rx_qpc += dt_ns;
+          if (now_qpc > last_rx_qpc + 100000000ULL) last_rx_qpc = now_qpc;
         }
       }
 

@@ -302,9 +302,9 @@ void test_long_duration_clock_drift_and_mixed_rates() {
   assert(db.recovery_events == 0);
   // Analytical max step for 0.5*sin(2*pi*440/48000) is ~0.0288; any click would exceed 0.04!
   assert(max_step_jump_a < 0.04f);
-  // After 10ms pull, resampler holds ~(20 - 5) = 15 ms, plus hw_padding
+  // After 10ms pull, wired resampler holds ~(20 - 5) = 15 ms, BT resampler holds ~(45 - 5) = 40 ms, plus hw_padding
   assert(std::abs((da.buffer_depth_ms - 5.0) - 15.0) < 0.8);
-  assert(std::abs((db.buffer_depth_ms - 8.0) - 15.0) < 0.8);
+  assert(std::abs((db.buffer_depth_ms - 8.0) - 40.0) < 0.8);
 }
 
 void test_acoustic_calibration_cross_correlation() {
@@ -1112,6 +1112,75 @@ void test_loopback_master_volume_and_mute() {
   assert(peak_muted < 0.01f);
 }
 
+void test_bluetooth_clock_jitter_rejection_and_headroom() {
+  std::printf("[TEST] Bluetooth clock burst-jitter rejection & 45ms BT buffer headroom...\n");
+  // 1. AudioClockTracker rejects -4609 ppm Bluetooth ACL packet-burst spike
+  AudioClockTracker clk;
+  clk.reset(44100.0);
+  clk.push_sample(0, 44100, 1000000000ULL);
+  // Short 0.35s sample should NOT update drift (< 1.0s window)
+  clk.push_sample(15000, 44100, 1350000000ULL);
+  assert(std::abs(clk.drift_ppm()) < 1.0);
+  // 1.2s sample with simulated -4609 ppm BT stall must be rejected (> 1500 ppm bound)
+  clk.push_sample(52675, 44100, 2200000000ULL);
+  assert(std::abs(clk.drift_ppm()) <= 1500.0);
+  assert(std::abs(clk.drift_ppm()) < 1.0);
+
+  // Valid small crystal drift (+80 ppm over several 1s+ samples) is accepted accurately
+  clk.reset(44100.0);
+  clk.push_sample(0, 44100, 1000000000ULL);
+  for (int i = 1; i <= 12; ++i) {
+    double t_s = 0.25 * i;
+    uint64_t frames = static_cast<uint64_t>(44100.0 * t_s * 1.00008);
+    uint64_t qpc = 1000000000ULL + static_cast<uint64_t>(t_s * 1.0e9);
+    clk.push_sample(frames, 44100, qpc);
+  }
+  assert(clk.is_locked());
+  assert(std::abs(clk.drift_ppm()) > 1.0 && std::abs(clk.drift_ppm()) < 100.0);
+
+  // 2. Bluetooth endpoint primes with ~45ms headroom and survives 30ms burst gap without underrun
+  AudioEngine engine;
+  engine.set_mode(EngineMode::LoopbackMirror);
+  AudioFormat fmt;
+  fmt.sample_rate = 44100;
+  fmt.channels = 2;
+  fmt.bits_per_sample = 32;
+  fmt.format = SampleFormat::Float32;
+
+  OutputEndpointConfig pri;
+  pri.id = "bt-pri"; pri.name = "SK100"; pri.is_primary = true; pri.enabled = true;
+  pri.is_connected = true; pri.is_bluetooth = true;
+  OutputEndpointConfig mir;
+  mir.id = "bt-mir"; mir.name = "EDIFIER R1280DBs"; mir.is_primary = false; mir.enabled = true;
+  mir.is_connected = true; mir.is_bluetooth = true; mir.dsp.bypass = true;
+  engine.upsert_endpoint_config(pri);
+  engine.upsert_endpoint_config(mir);
+  engine.update_primary_capture_info("bt-pri", "SK100", fmt, 10.0);
+
+  std::vector<float> cap(441 * 2, 0.25f);
+  std::vector<float> out(441 * 2, 0.0f);
+  bool silent = false;
+  // Push 10 chunks (100 ms) so ring stabilizes at ~45 ms target
+  for (int i = 0; i < 10; ++i) {
+    engine.push_loopback_audio(reinterpret_cast<const uint8_t*>(cap.data()), 441, fmt, false,
+                               static_cast<uint64_t>(i + 1) * 10000000ULL);
+    engine.pull_endpoint_audio("bt-mir", 441, 0.01, reinterpret_cast<uint8_t*>(out.data()), fmt, &silent);
+  }
+  // Simulate a 30ms BT burst gap (3 render pulls before capture burst catches up)
+  for (int i = 0; i < 3; ++i) {
+    engine.pull_endpoint_audio("bt-mir", 441, 0.01, reinterpret_cast<uint8_t*>(out.data()), fmt, &silent);
+  }
+  auto diag = engine.get_diagnostics();
+  bool checked_mir = false;
+  for (const auto& ep : diag.endpoints) {
+    if (ep.id == "bt-mir") {
+      checked_mir = true;
+      assert(ep.underruns == 0);
+    }
+  }
+  assert(checked_mir);
+}
+
 }  // namespace
 
 int main() {
@@ -1130,6 +1199,7 @@ int main() {
   test_calibration_timing_compensation_and_undo();
   test_pause_zero_underruns_and_primary_exclusivity();
   test_loopback_master_volume_and_mute();
+  test_bluetooth_clock_jitter_rejection_and_headroom();
   std::printf("ALL AUDIO ENGINE TESTS PASSED!\n");
   return 0;
 }

@@ -2,16 +2,16 @@
 
 Play music across multiple Windows speakers in sync, show transparent lyrics on your desktop wallpaper, and sing karaoke with live microphone controls — all in one standalone Windows 64-bit desktop app with no separate runtimes to install.
 
-**Current status:** Pre-release (`1.1.0-dev` / `development`). Automated unit, integration, UI smoke, cross-compile, native Windows build, and headless launch checks pass. Physical Windows 10/11 hardware testing with real speakers, Bluetooth devices, and microphones is still pending. See the [Roadmap to v2.0](docs/ROADMAP.md) for upcoming milestones.
+**Current status:** Pre-release (`1.1.1-dev` / `development`). Automated unit, integration, UI smoke, cross-compile, native Windows build, and headless launch checks pass. Physical Windows 10/11 hardware testing with real speakers, Bluetooth devices, and microphones is still pending. See the [Roadmap to v2.0](docs/ROADMAP.md) for upcoming milestones.
 
 ---
 
 ## Downloads & Setup (Windows 10 / 11 64-bit)
 
-- **[Download Windows Installer (`LIN4CRE-AudioStudio-Setup.exe`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.1.0-dev/LIN4CRE-AudioStudio-Setup.exe)** *(Recommended)* — Guided Windows installer with zero extra DLLs or runtimes required. Installs `AudioStudio.exe` and all UI/script assets cleanly and adds Start Menu & Desktop shortcuts.
+- **[Download Windows Installer (`LIN4CRE-AudioStudio-Setup.exe`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.1.1-dev/LIN4CRE-AudioStudio-Setup.exe)** *(Recommended)* — Guided Windows installer with zero extra DLLs or runtimes required. Installs `AudioStudio.exe` and all UI/script assets cleanly and adds Start Menu & Desktop shortcuts.
 - **[Setup & Download Website (Vercel)](https://lin4cre-audio-studio.vercel.app)** — Web download portal, changelog, honesty matrix & 3-step Windows setup guide.
-- **[Download Windows x64 Portable ZIP (`LIN4CRE-AudioStudio-win64.zip`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.1.0-dev/LIN4CRE-AudioStudio-win64.zip)** — Portable archive (extract the full folder before launching `AudioStudio.exe`).
-- **[Download SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.1.0-dev/SHA256SUMS.txt)** &middot; **[Auto-Updater Metadata (`version.json`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.1.0-dev/version.json)**
+- **[Download Windows x64 Portable ZIP (`LIN4CRE-AudioStudio-win64.zip`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.1.1-dev/LIN4CRE-AudioStudio-win64.zip)** — Portable archive (extract the full folder before launching `AudioStudio.exe`).
+- **[Download SHA-256 Checksums (`SHA256SUMS.txt`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.1.1-dev/SHA256SUMS.txt)** &middot; **[Auto-Updater Metadata (`version.json`)](https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.1.1-dev/version.json)**
 - **[Product Roadmap (v1.0 → v2.0)](docs/ROADMAP.md)** &middot; **[Changelog](CHANGELOG.md)**
 - **[♥ Show Support on PayPal (`paypal.me/dlinacre16`)](https://www.paypal.me/dlinacre16)** — Free forever: no ads, no paid tier, no account, nothing locked.
 - **[View All Releases](https://github.com/DLinacre/AUDIO-STUDIO/releases)**

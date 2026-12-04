@@ -88,9 +88,9 @@ struct StudioSettings {
   float mic_reverb = 0.25f;
   int mic_fx_mode = 1;  // Studio
 
-  // Optional Local AI Copilot settings
+  // Optional Local AI Troubleshooter settings (not required — built-in offline troubleshooter runs by default)
   bool copilot_enabled = false;
-  std::string copilot_backend = "ollama";  // "ollama", "llama_cpp", "diagnostic_only"
+  std::string copilot_backend = "diagnostic_only";  // "diagnostic_only", "ollama", "llama_cpp"
   std::string copilot_endpoint = "http://127.0.0.1:11434";
   std::string copilot_model = "";
   bool copilot_use_gpu = true;

@@ -163,14 +163,15 @@ void AudioClockTracker::push_sample(uint64_t device_pos, uint64_t clock_freq, ui
   ++sample_count_;
 
   const double elapsed_s = static_cast<double>(qpc_ns - anchor_qpc_ns_) * 1e-9;
-  if (elapsed_s >= 0.25) {
+  if (elapsed_s >= 1.0) {
     const double d_frames = static_cast<double>(device_pos - anchor_pos_) * scale;
     const double inst_rate = d_frames / elapsed_s;
-    // Reject obvious QPC/stream stall outliers (> +/- 2% from nominal)
-    if (inst_rate > nominal_rate_ * 0.98 && inst_rate < nominal_rate_ * 1.02) {
-      const double alpha = (elapsed_s < 2.0) ? 0.15 : 0.08;
+    // Reject Bluetooth ACL packet-burst jitter and QPC stall outliers (> +/- 0.15% / 1500 ppm)
+    if (inst_rate > nominal_rate_ * 0.9985 && inst_rate < nominal_rate_ * 1.0015) {
+      const double alpha = (elapsed_s < 2.5) ? 0.08 : 0.05;
       measured_rate_ = measured_rate_ * (1.0 - alpha) + inst_rate * alpha;
-      drift_ppm_ = ((measured_rate_ - nominal_rate_) / nominal_rate_) * 1.0e6;
+      double raw_ppm = ((measured_rate_ - nominal_rate_) / nominal_rate_) * 1.0e6;
+      drift_ppm_ = std::clamp(raw_ppm, -1500.0, 1500.0);
     }
     // Slide anchor every 4 seconds so long-running thermal drift is tracked accurately.
     if (elapsed_s >= 4.0) {
@@ -207,7 +208,7 @@ double ClockSyncController::update(double dt_s,
                                    double clock_skew_ratio,
                                    double buffered_frames) {
   if (nominal_ratio <= 0.1 || nominal_ratio >= 10.0) nominal_ratio = 1.0;
-  if (clock_skew_ratio <= 0.98 || clock_skew_ratio >= 1.02) clock_skew_ratio = 1.0;
+  if (clock_skew_ratio <= 0.9985 || clock_skew_ratio >= 1.0015) clock_skew_ratio = 1.0;
   dt_s = std::clamp(dt_s, 0.0005, 0.1);
 
   // Positive phase_error means buffer has MORE frames than target -> read slightly faster.
