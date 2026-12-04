@@ -804,6 +804,88 @@ void test_zero_setup_troubleshooter(const std::string& tmp_dir) {
   CHECK(!resp.suggested_actions.empty());
 }
 
+void test_bt_latency_memory_and_hfp_guard(const std::string& tmp_dir) {
+  std::cout << "[Test] v1.2.0 Persistent BT Latency Memory & HFP Auto-Guard...\n";
+  const std::string lib_dir = tmp_dir + "/v120_lib";
+  const std::string cid = "{11112222-3333-4444-5555-666677778888}";
+  {
+    studio::audio::AudioEngine engine;
+    studio::library::MusicLibrary lib(lib_dir);
+    studio::audio::OutputEndpointConfig a2dp;
+    a2dp.id = "bt-old-id";
+    a2dp.name = "Headphones (Studio BT)";
+    a2dp.is_bluetooth = true;
+    a2dp.is_hands_free = false;
+    a2dp.is_connected = true;
+    a2dp.container_id = cid;
+    a2dp.enabled = false;
+    engine.upsert_endpoint_config(a2dp);
+
+    studio::audio::OutputEndpointConfig hfp;
+    hfp.id = "bt-hfp-id";
+    hfp.name = "Headset (Studio BT Hands-Free)";
+    hfp.is_bluetooth = true;
+    hfp.is_hands_free = true;
+    hfp.is_connected = true;
+    hfp.container_id = cid;
+    hfp.enabled = true;
+    engine.upsert_endpoint_config(hfp);
+
+    studio::server::StudioServer srv(engine, lib, fs::current_path().string() + "/ui");
+    std::string host = "127.0.0.1:" + std::to_string(srv.port() ? srv.port() : 45000);
+
+    // 1. Save BT latency on old endpoint ID -> saved to bt_latency_profiles by container_id
+    auto set_r = srv.handle_http_request(
+        {"POST", "/api/routing/endpoint", "", {{"host", host}, {"x-studio-token", srv.token()}},
+         R"({"id":"bt-old-id","bluetooth_latency_ms":135,"user_offset_ms":-12})"});
+    CHECK(set_r.status == 200);
+    CHECK(!lib.get_settings().bt_latency_profiles.empty());
+
+    // 2. Apply HFP Auto-Guard -> disables HFP and enables A2DP stereo sibling
+    auto hfp_r = srv.handle_http_request(
+        {"POST", "/api/copilot/apply", "", {{"host", host}, {"x-studio-token", srv.token()}},
+         R"({"action_id":"fix_hfp_guard"})"});
+    CHECK(hfp_r.status == 200);
+    bool a2dp_on = false, hfp_off = false;
+    for (const auto& c : engine.get_endpoint_configs()) {
+      if (c.id == "bt-old-id" && c.enabled) a2dp_on = true;
+      if (c.id == "bt-hfp-id" && !c.enabled) hfp_off = true;
+    }
+    CHECK(a2dp_on && hfp_off);
+  }
+
+  // 3. Reload library on a NEW WASAPI endpoint ID with the same container_id -> auto-restores latency!
+  studio::library::MusicLibrary lib2(lib_dir);
+  lib2.load();
+  CHECK(lib2.get_settings().hfp_auto_guard);
+  CHECK(!lib2.get_settings().bt_latency_profiles.empty());
+
+  studio::audio::AudioEngine engine2;
+  studio::audio::OutputEndpointConfig re_paired;
+  re_paired.id = "bt-new-wasapi-id";
+  re_paired.name = "Headphones (Studio BT)";
+  re_paired.is_bluetooth = true;
+  re_paired.is_connected = true;
+  re_paired.container_id = cid;
+  re_paired.bt_latency_source = "none";
+  engine2.upsert_endpoint_config(re_paired);
+
+  studio::server::StudioServer srv2(engine2, lib2, fs::current_path().string() + "/ui");
+  std::string host2 = "127.0.0.1:" + std::to_string(srv2.port() ? srv2.port() : 45000);
+  auto st_r = srv2.handle_http_request({"GET", "/api/state", "", {{"host", host2}, {"x-studio-token", srv2.token()}}, ""});
+  CHECK(st_r.status == 200);
+  CHECK(st_r.body.find("\"bt_latency_source\":\"memory\"") != std::string::npos);
+  bool restored = false;
+  for (const auto& c : engine2.get_endpoint_configs()) {
+    if (c.id == "bt-new-wasapi-id") {
+      restored = (std::abs(c.bluetooth_latency_ms - 135.0) < 0.01 &&
+                  std::abs(c.user_offset_ms - (-12.0)) < 0.01 &&
+                  c.bt_latency_source == "memory");
+    }
+  }
+  CHECK(restored);
+}
+
 }  // namespace
 
 int main() {
@@ -820,6 +902,7 @@ int main() {
   test_updater_manifest_sha256_and_routes(tmp_dir);
   test_speaker_scenes_and_soft_limiter(tmp_dir);
   test_zero_setup_troubleshooter(tmp_dir);
+  test_bt_latency_memory_and_hfp_guard(tmp_dir);
 
   fs::remove_all(tmp_dir, ec);
   if (g_failures > 0) {

@@ -1,7 +1,19 @@
 # Changelog
 
 All notable changes to **LIN4CRE Audio Studio** are documented in this file.
-Release channel remains `development` (`VERSION=1.1.1-dev`) until physical Windows 10/11 hardware verification (`W1–W7`) is completed. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the path to `v2.0.0`.
+Release channel remains `development` (`VERSION=1.2.0-dev`) until physical Windows 10/11 hardware verification (`W1–W7`) is completed. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the path to `v2.0.0`.
+
+## [1.2.0-dev] - 2026-11-29 (Bluetooth HFP Auto-Guard, BT Latency Memory & Live Speaker Meters)
+
+### Added
+- **Bluetooth Hands-Free (HFP) Auto-Guard (`src/copilot/copilot.cpp`, `src/main.cpp`, `src/library/library.{h,cpp}`, `ui/`)**:
+  - Added `hfp_auto_guard` setting (enabled by default) and the safe repair action `fix_hfp_guard` (**Switch to Stereo**) to automatically disable low-bandwidth `16 kHz` mono Hands-Free outputs and enable their matching Bluetooth Stereo (`A2DP`) sibling by `container_id` or device name.
+  - Added an inline HFP warning banner in **Speakers & Sync** and a `HFP Auto-Guard` toggle next to `Follow Windows Default Output`.
+- **Persistent Bluetooth Latency Memory (`src/library/library.{h,cpp}`, `src/server/studio_server.cpp`, `src/main.cpp`)**:
+  - Persisted Bluetooth latency & alignment offsets in `settings.json` (`bt_latency_profiles`) keyed by normalized `container_id`, `aep_id`, and Bluetooth device name.
+  - Automatically restores saved alignment (`bt_latency_source: "memory"`) on startup or when Bluetooth headphones reconnect under a new Windows WASAPI endpoint ID, displaying a **BT Memory Restored** badge in the UI.
+- **Per-Speaker Live Output Level Meters (`src/audio/engine.{h,cpp}`, `src/server/studio_server.cpp`, `ui/`)**:
+  - Added lock-free per-speaker `peak_left` / `peak_right` metering updated on every audio render pull and displayed live on every speaker card in **Speakers & Sync** and the **Now Playing** right rail.
 
 ## [1.1.1-dev] - 2026-11-29 (Bluetooth Clock Stability & Zero-Setup Troubleshooter)
 

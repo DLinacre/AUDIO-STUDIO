@@ -694,6 +694,21 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     auto diag = engine_.get_diagnostics();
     const auto& spec = diag.spectrum;
     auto settings = library_.get_settings();
+    // Auto-restore persistent Bluetooth latency memory for newly attached BT endpoints
+    if (!settings.bt_latency_profiles.empty()) {
+      auto cur_cfgs = engine_.get_endpoint_configs();
+      bool restored_any = false;
+      for (auto& c : cur_cfgs) {
+        if (c.is_bluetooth && c.bt_latency_source == "none" &&
+            studio::library::restore_bt_latency(settings, c.container_id, c.aep_id, c.name,
+                                                c.bluetooth_latency_ms, c.user_offset_ms,
+                                                c.bt_latency_source)) {
+          engine_.upsert_endpoint_config(c);
+          restored_any = true;
+        }
+      }
+      if (restored_any) diag = engine_.get_diagnostics();
+    }
     studio::copilot::LyricsContextInfo lyr;
     if (bridge_.get_context) lyr = bridge_.get_context();
     studio::audio::BluetoothSnapshot bt_snap;
@@ -788,6 +803,8 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
          << "\"drift_ppm\":" << ep.drift_ppm << ","
          << "\"buffer_depth_ms\":" << ep.buffer_depth_ms << ","
          << "\"resampling_ratio\":" << ep.resampling_ratio << ","
+         << "\"peak_left\":" << ep.peak_left << ","
+         << "\"peak_right\":" << ep.peak_right << ","
          << "\"underruns\":" << ep.underruns << ","
          << "\"overruns\":" << ep.overruns << ","
          << "\"recovery_events\":" << ep.recovery_events << ","
@@ -841,6 +858,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "},\"settings\":{"
        << "\"ui_theme\":\"" << studio::library::json_escape(settings.ui_theme) << "\","
        << "\"follow_windows_default\":" << (engine_.follow_windows_default() ? "true" : "false") << ","
+       << "\"hfp_auto_guard\":" << (settings.hfp_auto_guard ? "true" : "false") << ","
        << "\"global_bypass_dsp\":" << (settings.global_bypass_dsp ? "true" : "false") << ","
        << "\"clarity_preset\":" << settings.clarity_preset << ","
        << "\"desktop_mode\":\"" << studio::library::json_escape(settings.desktop_mode) << "\","
@@ -859,7 +877,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "},\"update\":"
        << (bridge_.get_update_status_json
                ? bridge_.get_update_status_json()
-               : "{\"current_version\":\"1.1.1-dev\",\"current_channel\":\"development\",\"state\":\"idle\",\"update_available\":false,\"busy\":false,\"support_url\":\"https://www.paypal.me/dlinacre16\",\"site_url\":\"https://lin4cre-audio-studio.vercel.app\"}")
+               : "{\"current_version\":\"1.2.0-dev\",\"current_channel\":\"development\",\"state\":\"idle\",\"update_available\":false,\"busy\":false,\"support_url\":\"https://www.paypal.me/dlinacre16\",\"site_url\":\"https://lin4cre-audio-studio.vercel.app\"}")
        << "}";
     return json_resp(200, os.str());
   }
@@ -961,13 +979,21 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
       if (e.id == id) { cfg = e; break; }
     }
     if (!body_json.get_str("name").empty()) cfg.name = body_json.get_str("name");
+    if (!body_json.get_str("container_id").empty()) cfg.container_id = body_json.get_str("container_id");
+    if (!body_json.get_str("aep_id").empty()) cfg.aep_id = body_json.get_str("aep_id");
     if (const auto* v = body_json.find("enabled")) cfg.enabled = v->b;
     if (const auto* v = body_json.find("is_bluetooth")) cfg.is_bluetooth = v->b;
+    if (const auto* v = body_json.find("is_hands_free")) cfg.is_hands_free = v->b;
+    bool latency_edited = false;
     if (const auto* v = body_json.find("bluetooth_latency_ms")) {
       cfg.bluetooth_latency_ms = std::clamp(v->num, 0.0, 1000.0);
       cfg.bt_latency_source = (cfg.bluetooth_latency_ms > 0.0) ? "user" : "none";
+      latency_edited = true;
     }
-    if (const auto* v = body_json.find("user_offset_ms")) cfg.user_offset_ms = v->num;
+    if (const auto* v = body_json.find("user_offset_ms")) {
+      cfg.user_offset_ms = v->num;
+      latency_edited = true;
+    }
     if (const auto* v = body_json.find("volume")) cfg.dsp.volume = static_cast<float>(std::clamp(v->num, 0.0, 2.0));
     if (const auto* v = body_json.find("muted")) cfg.dsp.muted = v->b;
     if (const auto* v = body_json.find("bypass")) cfg.dsp.bypass = v->b;
@@ -981,10 +1007,20 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
       int cm = static_cast<int>(v->num);
       cfg.dsp.channel_mode = static_cast<studio::audio::ChannelMode>(std::clamp(cm, 0, 3));
     }
+
+    auto s = library_.get_settings();
+    if (cfg.is_bluetooth && !latency_edited && cfg.bt_latency_source == "none") {
+      studio::library::restore_bt_latency(s, cfg.container_id, cfg.aep_id, cfg.name,
+                                          cfg.bluetooth_latency_ms, cfg.user_offset_ms,
+                                          cfg.bt_latency_source);
+    }
+    if (cfg.is_bluetooth && latency_edited) {
+      studio::library::remember_bt_latency(s, cfg.container_id, cfg.aep_id, cfg.name,
+                                           cfg.bluetooth_latency_ms, cfg.user_offset_ms);
+    }
     engine_.upsert_endpoint_config(cfg);
 
     // Persist endpoint configuration
-    auto s = library_.get_settings();
     bool found = false;
     for (auto& sep : s.endpoints) {
       if (sep.id == id) {
@@ -1212,6 +1248,10 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
           sep.clarity_preset = static_cast<int>(cfg.dsp.clarity);
           sep.channel_mode = static_cast<int>(cfg.dsp.channel_mode);
           s.endpoints.push_back(std::move(sep));
+        }
+        if (cfg.is_bluetooth && (cfg.bluetooth_latency_ms != 0.0 || cfg.user_offset_ms != 0.0)) {
+          studio::library::remember_bt_latency(s, cfg.container_id, cfg.aep_id, cfg.name,
+                                               cfg.bluetooth_latency_ms, cfg.user_offset_ms);
         }
       }
       library_.update_settings(s);
@@ -1778,6 +1818,9 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
     act.id = body_json.get_str("action_id");
     std::string msg;
     bool ok = studio::copilot::apply_safe_repair_action(act, engine_, library_, msg);
+    if (act.id == "fix_hfp_guard" && ok && bridge_.refresh_audio_endpoints) {
+      bridge_.refresh_audio_endpoints();
+    }
     if (act.id == "reattach_desktop_lyrics" && bridge_.retry_desktop_attach) {
       bridge_.retry_desktop_attach();
       ok = true;
@@ -1870,6 +1913,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
       engine_.set_follow_windows_default(v->b);
       if (bridge_.refresh_audio_endpoints) bridge_.refresh_audio_endpoints();
     }
+    if (const auto* v = body_json.find("hfp_auto_guard")) s.hfp_auto_guard = v->b;
     if (const auto* v = body_json.find("copilot_enabled")) s.copilot_enabled = v->b;
     if (body_json.find("copilot_backend")) {
       std::string bk = body_json.get_str("copilot_backend");

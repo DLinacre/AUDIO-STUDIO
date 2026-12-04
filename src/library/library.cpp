@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -285,6 +286,7 @@ bool MusicLibrary::load() {
       if (const auto* v = j.find("start_with_windows")) settings_.start_with_windows = v->b;
       if (const auto* v = j.find("close_to_tray")) settings_.close_to_tray = v->b;
       if (const auto* v = j.find("follow_windows_default")) settings_.follow_windows_default = v->b;
+      if (const auto* v = j.find("hfp_auto_guard")) settings_.hfp_auto_guard = v->b;
       settings_.primary_device_id = j.get_str("primary_device_id");
       if (const auto* v = j.find("global_bypass_dsp")) settings_.global_bypass_dsp = v->b;
       settings_.clarity_preset = static_cast<int>(j.get_num("clarity_preset", 0));
@@ -305,7 +307,7 @@ bool MusicLibrary::load() {
       settings_.mic_reverb = static_cast<float>(j.get_num("mic_reverb", 0.25));
       settings_.mic_fx_mode = static_cast<int>(j.get_num("mic_fx_mode", 1));
       if (const auto* v = j.find("copilot_enabled")) settings_.copilot_enabled = v->b;
-      settings_.copilot_backend = j.get_str("copilot_backend", "ollama");
+      settings_.copilot_backend = j.get_str("copilot_backend", "diagnostic_only");
       settings_.copilot_endpoint = j.get_str("copilot_endpoint", "http://127.0.0.1:11434");
       settings_.copilot_model = j.get_str("copilot_model");
       if (const auto* v = j.find("copilot_use_gpu")) settings_.copilot_use_gpu = v->b;
@@ -364,6 +366,21 @@ bool MusicLibrary::load() {
             if (!scene.id.empty() && !scene.name.empty()) {
               settings_.scenes.push_back(std::move(scene));
             }
+          }
+        }
+      }
+      settings_.bt_latency_profiles.clear();
+      if (const auto* btp = j.find("bt_latency_profiles")) {
+        if (btp->is_array()) {
+          for (const auto& item : btp->arr) {
+            if (!item.is_object()) continue;
+            BluetoothLatencyProfile p;
+            p.key = item.get_str("key");
+            p.name = item.get_str("name");
+            p.bluetooth_latency_ms = item.get_num("bluetooth_latency_ms", 0.0);
+            p.user_offset_ms = item.get_num("user_offset_ms", 0.0);
+            p.updated_at_ms = static_cast<int64_t>(item.get_num("updated_at_ms", 0.0));
+            if (!p.key.empty()) settings_.bt_latency_profiles.push_back(std::move(p));
           }
         }
       }
@@ -447,6 +464,7 @@ bool MusicLibrary::save_settings_locked() {
      << "  \"start_with_windows\": " << (settings_.start_with_windows ? "true" : "false") << ",\n"
      << "  \"close_to_tray\": " << (settings_.close_to_tray ? "true" : "false") << ",\n"
      << "  \"follow_windows_default\": " << (settings_.follow_windows_default ? "true" : "false") << ",\n"
+     << "  \"hfp_auto_guard\": " << (settings_.hfp_auto_guard ? "true" : "false") << ",\n"
      << "  \"primary_device_id\": \"" << json_escape(settings_.primary_device_id) << "\",\n"
      << "  \"global_bypass_dsp\": " << (settings_.global_bypass_dsp ? "true" : "false") << ",\n"
      << "  \"clarity_preset\": " << settings_.clarity_preset << ",\n"
@@ -516,6 +534,20 @@ bool MusicLibrary::save_settings_locked() {
     }
     os << "]}";
     if (i + 1 < settings_.scenes.size()) os << ",";
+    os << "\n";
+  }
+  os << "  ],\n"
+     << "  \"bt_latency_profiles\": [\n";
+  for (size_t i = 0; i < settings_.bt_latency_profiles.size(); ++i) {
+    const auto& p = settings_.bt_latency_profiles[i];
+    os << "    {"
+       << "\"key\":\"" << json_escape(p.key) << "\","
+       << "\"name\":\"" << json_escape(p.name) << "\","
+       << "\"bluetooth_latency_ms\":" << p.bluetooth_latency_ms << ","
+       << "\"user_offset_ms\":" << p.user_offset_ms << ","
+       << "\"updated_at_ms\":" << p.updated_at_ms
+       << "}";
+    if (i + 1 < settings_.bt_latency_profiles.size()) os << ",";
     os << "\n";
   }
   os << "  ]\n}\n";
@@ -847,6 +879,118 @@ void MusicLibrary::migrate_legacy_data_if_needed(const std::string& legacy_ytl_d
     if (in_device && !cur.id.empty()) settings_.endpoints.push_back(cur);
     save_settings_locked();
   }
+}
+
+namespace {
+std::string normalize_bt_name_key(const std::string& raw) {
+  std::string s = ytl::to_lower_ascii(ytl::trim(raw));
+  for (const char* pfx : {"headphones (", "headset (", "speakers ("}) {
+    if (s.rfind(pfx, 0) == 0 && s.size() > std::strlen(pfx)) {
+      s = s.substr(std::strlen(pfx));
+      if (!s.empty() && s.back() == ')') s.pop_back();
+      s = ytl::trim(s);
+      break;
+    }
+  }
+  for (const char* sfx : {" hands-free ag audio", " hands-free", " stereo"}) {
+    size_t sl = std::strlen(sfx);
+    if (s.size() > sl && s.compare(s.size() - sl, sl, sfx) == 0) {
+      s = ytl::trim(s.substr(0, s.size() - sl));
+    }
+  }
+  return s;
+}
+
+bool is_nonzero_guid_str(const std::string& s) {
+  std::string t = ytl::to_lower_ascii(ytl::trim(s));
+  if (t.empty()) return false;
+  for (char c : t) {
+    if (c != '0' && c != '{' && c != '}' && c != '-') return true;
+  }
+  return false;
+}
+}  // namespace
+
+std::string make_bt_memory_key(const std::string& container_id,
+                               const std::string& aep_id,
+                               const std::string& name) {
+  if (is_nonzero_guid_str(container_id)) {
+    return "cid:" + ytl::to_lower_ascii(ytl::trim(container_id));
+  }
+  std::string a = ytl::to_lower_ascii(ytl::trim(aep_id));
+  if (!a.empty()) {
+    return "aep:" + a;
+  }
+  std::string nm = normalize_bt_name_key(name);
+  if (!nm.empty()) {
+    return "name:" + nm;
+  }
+  return "";
+}
+
+void remember_bt_latency(StudioSettings& settings,
+                         const std::string& container_id,
+                         const std::string& aep_id,
+                         const std::string& name,
+                         double bluetooth_latency_ms,
+                         double user_offset_ms) {
+  std::vector<std::string> keys;
+  if (is_nonzero_guid_str(container_id)) keys.push_back("cid:" + ytl::to_lower_ascii(ytl::trim(container_id)));
+  if (!ytl::trim(aep_id).empty()) keys.push_back("aep:" + ytl::to_lower_ascii(ytl::trim(aep_id)));
+  std::string nm = normalize_bt_name_key(name);
+  if (!nm.empty()) keys.push_back("name:" + nm);
+  if (keys.empty()) return;
+
+  const int64_t ts = now_epoch_ms();
+  for (const auto& key : keys) {
+    bool updated = false;
+    for (auto& p : settings.bt_latency_profiles) {
+      if (p.key == key) {
+        p.name = name.empty() ? p.name : name;
+        p.bluetooth_latency_ms = bluetooth_latency_ms;
+        p.user_offset_ms = user_offset_ms;
+        p.updated_at_ms = ts;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      BluetoothLatencyProfile p;
+      p.key = key;
+      p.name = name;
+      p.bluetooth_latency_ms = bluetooth_latency_ms;
+      p.user_offset_ms = user_offset_ms;
+      p.updated_at_ms = ts;
+      settings.bt_latency_profiles.push_back(std::move(p));
+    }
+  }
+}
+
+bool restore_bt_latency(const StudioSettings& settings,
+                        const std::string& container_id,
+                        const std::string& aep_id,
+                        const std::string& name,
+                        double& bluetooth_latency_ms,
+                        double& user_offset_ms,
+                        std::string& bt_latency_source) {
+  if (bluetooth_latency_ms != 0.0 || user_offset_ms != 0.0) return false;
+  std::vector<std::string> keys;
+  if (is_nonzero_guid_str(container_id)) keys.push_back("cid:" + ytl::to_lower_ascii(ytl::trim(container_id)));
+  if (!ytl::trim(aep_id).empty()) keys.push_back("aep:" + ytl::to_lower_ascii(ytl::trim(aep_id)));
+  std::string nm = normalize_bt_name_key(name);
+  if (!nm.empty()) keys.push_back("name:" + nm);
+
+  for (const auto& key : keys) {
+    for (const auto& p : settings.bt_latency_profiles) {
+      if (p.key == key && (p.bluetooth_latency_ms != 0.0 || p.user_offset_ms != 0.0)) {
+        bluetooth_latency_ms = p.bluetooth_latency_ms;
+        user_offset_ms = p.user_offset_ms;
+        bt_latency_source = "memory";
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace studio::library

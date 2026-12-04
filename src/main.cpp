@@ -338,6 +338,22 @@ int main(int argc, char** argv) {
         break;
       }
     }
+    if (cfg.is_bluetooth) {
+      studio::library::restore_bt_latency(settings, cfg.container_id, cfg.aep_id, cfg.name,
+                                          cfg.bluetooth_latency_ms, cfg.user_offset_ms,
+                                          cfg.bt_latency_source);
+    }
+    if (settings.hfp_auto_guard && cfg.is_hands_free && cfg.enabled && !cfg.is_primary) {
+      bool has_stereo_sibling = false;
+      for (const auto& other : devs) {
+        if (!other.is_capture && !other.is_hands_free && other.is_active &&
+            !other.container_id.empty() && other.container_id == cfg.container_id) {
+          has_stereo_sibling = true;
+          break;
+        }
+      }
+      if (has_stereo_sibling) cfg.enabled = false;
+    }
     engine.upsert_endpoint_config(cfg);
   }
   if (!primary_id.empty()) engine.set_primary_device(primary_id);

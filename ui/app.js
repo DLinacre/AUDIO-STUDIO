@@ -302,31 +302,46 @@ function renderRailDevices(endpoints, devices, stateObj = null) {
 
   const adviceBanner = document.getElementById("routingAdviceBanner");
   if (adviceBanner) {
+    const enabledHfp = rows.filter(r => r.enabled && r.is_hands_free);
     const enabledBt = rows.filter(r => r.enabled && r.is_bluetooth);
     const starvedEps = rows.filter(r => r.enabled && Number(r.underruns || 0) > 25);
-    if (enabledBt.length >= 2 || starvedEps.length > 0) {
+    if (enabledHfp.length > 0 || enabledBt.length >= 2 || starvedEps.length > 0) {
       adviceBanner.textContent = "";
       adviceBanner.classList.remove("hidden");
       const msgWrap = el("div");
-      if (enabledBt.length >= 2) {
-        msgWrap.appendChild(el("strong", "", "Dual-Bluetooth tip: "));
+      const actBtn = el("button", "btn btn-primary btn-sm");
+      actBtn.type = "button";
+      if (enabledHfp.length > 0) {
+        const h0 = enabledHfp[0];
+        msgWrap.appendChild(el("strong", "", "Hands-Free (HFP) Guard: "));
         msgWrap.appendChild(document.createTextNode(
-          `You have ${enabledBt.length} Bluetooth speakers enabled at once. Most Windows PCs share one Bluetooth radio, which can starve the 2nd headset/speaker. For reliable two-speaker playback, pair 1 wired/USB speaker with 1 Bluetooth speaker, or click Re-Sync.`));
+          `"${h0.name || h0.id}" is using the low-bandwidth 16 kHz mono Hands-Free profile. Switch to Bluetooth Stereo (A2DP) for clean music audio.`));
+        actBtn.textContent = "Switch to Stereo";
+        actBtn.addEventListener("click", () => {
+          api("POST", "/api/copilot/apply", { action_id: "fix_hfp_guard" })
+            .then(r => { showToast(r.message || "Switched to Stereo."); lastEndpointSignature = ""; refreshState(); })
+            .catch(handleApiErr);
+        });
       } else {
-        const s0 = starvedEps[0];
-        msgWrap.appendChild(el("strong", "", "Audio dropout detected: "));
-        msgWrap.appendChild(document.createTextNode(
-          `"${s0.name || s0.id}" reported ${s0.underruns} buffer underruns. Click Re-Sync Speakers to rebuild its audio buffer.`));
+        if (enabledBt.length >= 2) {
+          msgWrap.appendChild(el("strong", "", "Dual-Bluetooth tip: "));
+          msgWrap.appendChild(document.createTextNode(
+            `You have ${enabledBt.length} Bluetooth speakers enabled at once. Most Windows PCs share one Bluetooth radio, which can starve the 2nd headset/speaker. For reliable two-speaker playback, pair 1 wired/USB speaker with 1 Bluetooth speaker, or click Re-Sync.`));
+        } else {
+          const s0 = starvedEps[0];
+          msgWrap.appendChild(el("strong", "", "Audio dropout detected: "));
+          msgWrap.appendChild(document.createTextNode(
+            `"${s0.name || s0.id}" reported ${s0.underruns} buffer underruns. Click Re-Sync Speakers to rebuild its audio buffer.`));
+        }
+        actBtn.textContent = "Re-Sync Speakers";
+        actBtn.addEventListener("click", () => {
+          api("POST", "/api/copilot/apply", { action_id: "reinit_endpoints" })
+            .then(r => { showToast(r.message || "Speakers re-synced."); refreshState(); })
+            .catch(handleApiErr);
+        });
       }
-      const resyncBtn = el("button", "btn btn-primary btn-sm", "Re-Sync Speakers");
-      resyncBtn.type = "button";
-      resyncBtn.addEventListener("click", () => {
-        api("POST", "/api/copilot/apply", { action_id: "reinit_endpoints" })
-          .then(r => { showToast(r.message || "Speakers re-synced."); refreshState(); })
-          .catch(handleApiErr);
-      });
       adviceBanner.appendChild(msgWrap);
-      adviceBanner.appendChild(resyncBtn);
+      adviceBanner.appendChild(actBtn);
     } else {
       adviceBanner.classList.add("hidden");
       adviceBanner.textContent = "";
@@ -379,6 +394,11 @@ function renderRailDevices(endpoints, devices, stateObj = null) {
       const subDiv = el("div", "rail-dev-sub", `${roleTag} · ${srText}`);
       subDiv.dataset.role = "sub";
       meta.appendChild(subDiv);
+      const mWrap = el("div", "rail-dev-meter");
+      const mFill = el("div", "rail-dev-meter-fill");
+      mFill.dataset.role = "railMeter";
+      mWrap.appendChild(mFill);
+      meta.appendChild(mWrap);
       left.appendChild(meta);
 
       const lbl = el("label", "btn-row");
@@ -418,6 +438,7 @@ function renderRailDevices(endpoints, devices, stateObj = null) {
       const led = item.querySelector('[data-role="led"]');
       const nameDiv = item.querySelector('[data-role="name"]');
       const subDiv = item.querySelector('[data-role="sub"]');
+      const rMeter = item.querySelector('[data-role="railMeter"]');
       const srcPill = item.querySelector('[data-role="srcPill"]');
       const chk = item.querySelector('[data-role="chk"]');
       const nextLed = `led ${ledCls}`;
@@ -429,6 +450,10 @@ function renderRailDevices(endpoints, devices, stateObj = null) {
       }
       const nextSub = `${roleTag} · ${srText}`;
       if (subDiv && subDiv.textContent !== nextSub) subDiv.textContent = nextSub;
+      if (rMeter) {
+        const lvl = ep.enabled ? Math.min(100, Math.round(Math.max(Number(ep.peak_left || 0), Number(ep.peak_right || 0)) * 100)) : 0;
+        rMeter.style.width = `${lvl}%`;
+      }
       const showSrcBadge = isLoopback && !!ep.is_primary;
       if (srcPill) srcPill.classList.toggle("hidden", !showSrcBadge);
       if (chk) {
@@ -472,7 +497,12 @@ function renderEndpoints(endpoints) {
     if (ep.is_primary) infoRow.appendChild(el("span", "badge badge-accent", isLoopback ? "Windows Source" : "Primary"));
     else if (ep.enabled) infoRow.appendChild(el("span", "badge badge-ok", "Mirrored"));
     infoRow.appendChild(el("span", `badge ${stateCls}`, epState || "unknown"));
-    infoRow.appendChild(el("span", "badge", typeLabel));
+    infoRow.appendChild(el("span", `badge ${ep.is_hands_free ? "badge-warn" : ""}`, typeLabel));
+    if (ep.bt_latency_source === "memory") {
+      infoRow.appendChild(el("span", "badge badge-accent", "BT Memory Restored"));
+    } else if (ep.bt_latency_source === "calibrated") {
+      infoRow.appendChild(el("span", "badge badge-ok", "Calibrated"));
+    }
     const srText = ep.sample_rate > 0 ? `${ep.sample_rate} Hz` : "Rate unknown";
     infoRow.appendChild(el("span", "mono hint", `${srText} · ${ep.format || "Unknown"} · ${ep.channels || 2}ch`));
 
@@ -519,6 +549,22 @@ function renderEndpoints(endpoints) {
       : "—";
     const stats = el("div", "mono hint",
       `Buffer: ${Number(ep.applied_delay_ms || 0).toFixed(1)} ms · HW Queue: ${hwLatTxt} · Drift: ${Number(ep.drift_ppm || 0).toFixed(1)} ppm · Underruns: ${ep.underruns || 0}`);
+
+    const meterRow = el("div", "ep-meter-row");
+    meterRow.appendChild(el("span", "mono hint", "Live Output L"));
+    const mTrackL = el("div", "ep-meter-track");
+    const mFillL = el("div", "ep-meter-fill");
+    mFillL.dataset.epMeterL = ep.id;
+    mFillL.style.width = `${Math.min(100, Math.round(Number(ep.peak_left || 0) * 100))}%`;
+    mTrackL.appendChild(mFillL);
+    meterRow.appendChild(mTrackL);
+    meterRow.appendChild(el("span", "mono hint", "R"));
+    const mTrackR = el("div", "ep-meter-track");
+    const mFillR = el("div", "ep-meter-fill");
+    mFillR.dataset.epMeterR = ep.id;
+    mFillR.style.width = `${Math.min(100, Math.round(Number(ep.peak_right || 0) * 100))}%`;
+    mTrackR.appendChild(mFillR);
+    meterRow.appendChild(mTrackR);
 
     const ctrls = el("div", "endpoint-controls");
     const mkInput = (label, attrs, evt, fn) => {
@@ -599,6 +645,7 @@ function renderEndpoints(endpoints) {
 
     row.appendChild(top);
     row.appendChild(stats);
+    row.appendChild(meterRow);
     row.appendChild(ctrls);
     wrap.appendChild(row);
   });
@@ -729,6 +776,10 @@ async function refreshState() {
       const cb = document.getElementById(fid);
       if (cb && document.activeElement !== cb) cb.checked = followVal;
     });
+    const hfpGuardChk = document.getElementById("hfpAutoGuardChk");
+    if (hfpGuardChk && document.activeElement !== hfpGuardChk && s.settings.hfp_auto_guard !== undefined) {
+      hfpGuardChk.checked = s.settings.hfp_auto_guard !== false;
+    }
 
     const masterVolEl = document.getElementById("masterVolSlider");
     if (masterVolEl && document.activeElement !== masterVolEl && s.master_volume !== undefined) {
@@ -899,6 +950,16 @@ async function refreshState() {
     if (epSig !== lastEndpointSignature && !routingWrap.contains(document.activeElement)) {
       lastEndpointSignature = epSig;
       renderEndpoints(s.endpoints);
+    } else {
+      s.endpoints.forEach(ep => {
+        const esc = (typeof CSS !== "undefined" && typeof CSS.escape === "function")
+          ? CSS.escape(ep.id)
+          : String(ep.id).replace(/["\\]/g, "\\$&");
+        const ml = routingWrap.querySelector(`[data-ep-meter-l="${esc}"]`);
+        const mr = routingWrap.querySelector(`[data-ep-meter-r="${esc}"]`);
+        if (ml) ml.style.width = `${Math.min(100, Math.round(Number(ep.peak_left || 0) * 100))}%`;
+        if (mr) mr.style.width = `${Math.min(100, Math.round(Number(ep.peak_right || 0) * 100))}%`;
+      });
     }
   } catch (err) {
     document.getElementById("engineStatusPill").textContent = "Disconnected";
@@ -1097,6 +1158,19 @@ document.getElementById("openKaraokeQuickBtn").addEventListener("click", () => a
       });
   });
 });
+
+const hfpGuardEl = document.getElementById("hfpAutoGuardChk");
+if (hfpGuardEl) {
+  hfpGuardEl.addEventListener("change", e => {
+    const val = e.target.checked;
+    api("POST", "/api/settings", { hfp_auto_guard: val })
+      .then(() => showToast(val ? "HFP Auto-Guard enabled (prefers Stereo A2DP)" : "HFP Auto-Guard disabled"))
+      .catch(err => {
+        e.target.checked = !val;
+        handleApiErr(err);
+      });
+  });
+}
 
 // Device scan & routing buttons
 document.getElementById("scanDevicesBtn").addEventListener("click", () => scanDevices(true));
@@ -1464,7 +1538,7 @@ refreshCopilotStatus();
 
 function renderUpdateStatus(upd, settings) {
   if (!upd) return;
-  const ver = upd.current_version || "1.1.1-dev";
+  const ver = upd.current_version || "1.2.0-dev";
   const chan = upd.current_channel || "development";
   const verTag = document.getElementById("sidebarVersionTag");
   const badge = document.getElementById("updateVersionBadge");

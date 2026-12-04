@@ -12,7 +12,7 @@ This roadmap charts the path from the initial `1.0.0-dev` foundation to `2.0.0`.
 
 ---
 
-## v1.1.0 — Speaker Scenes, Master Trim & Studio Ergonomics *(In Progress — `1.1.0-dev`)*
+## v1.1.0 — Speaker Scenes, Master Trim & Studio Ergonomics *(Shipped in `v1.1.0-dev` / `v1.1.1-dev`)*
 **Goal:** Make everyday multi-speaker switching, level matching, and local track importing effortless.
 
 - **Speaker Scenes / Room Presets:** Save, apply, and delete named routing configurations (e.g., *Desk Only*, *Living Room Party*, *Late Night*) capturing enabled speakers, per-speaker volumes, delay offsets, channel modes, soft-limiter state, and `Follow Windows Default`.
@@ -23,11 +23,12 @@ This roadmap charts the path from the initial `1.0.0-dev` foundation to `2.0.0`.
 
 ---
 
-## v1.2.0 — Physical Hardware Sign-Off & Bluetooth Profile Guardrails
-**Goal:** Complete physical Windows 10/11 hardware verification (`W1–W7`) and graduate from `-dev` pre-release to the `stable` release channel.
+## v1.2.0 — Physical Hardware Sign-Off & Bluetooth Profile Guardrails *(Software features shipped in `1.2.0-dev`; `W1–W7` sign-off pending)*
+**Goal:** Add Bluetooth Hands-Free guardrails, persistent Bluetooth latency memory, and per-speaker live metering, then complete physical Windows 10/11 hardware verification (`W1–W7`) before switching to `stable`.
 
-- **Bluetooth Hands-Free (HFP) Auto-Guard:** Detect when Windows activates low-bandwidth mono HFP (`16 kHz`) alongside A2DP stereo on the same headset/speaker and offer one-click guidance / auto-exclusion to prevent robotic audio.
-- **Persistent Bluetooth Latency Memory:** Remember calibrated or user-entered wireless latency keyed by Bluetooth device address / container ID so reconnecting headphones automatically restores alignment.
+- **Bluetooth Hands-Free (HFP) Auto-Guard:** Detect when Windows activates low-bandwidth mono HFP (`16 kHz`) alongside A2DP stereo on the same headset/speaker and offer one-click guidance / auto-exclusion (`fix_hfp_guard`) to prevent robotic audio.
+- **Persistent Bluetooth Latency Memory:** Remember calibrated or user-entered wireless latency keyed by Bluetooth `container_id` / `aep_id` / normalized device name (`bt_latency_profiles`) so reconnecting headphones automatically restores alignment (`bt_latency_source = "memory"`).
+- **Per-Speaker Live Level Meters:** Real-time atomic peak meters (`peak_left`, `peak_right`) in both the Now Playing sidebar and every speaker card in **Speakers & Sync**.
 - **Windows Hardware Acceptance (`W1–W7`):** Sign off real-world wired + USB + Bluetooth sync, sleep/wake recovery, live `WorkerW` wallpaper lyrics, and acoustic delay calibration on physical Windows 10/11 machines, switching `RELEASE_CHANNEL` to `stable`.
 
 ---
