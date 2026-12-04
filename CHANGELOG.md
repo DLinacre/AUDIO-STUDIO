@@ -1,7 +1,16 @@
 # Changelog
 
 All notable changes to **LIN4CRE Audio Studio** are documented in this file.
-Release channel remains `development` (`VERSION=1.2.0-dev`) until physical Windows 10/11 hardware verification (`W1–W7`) is completed. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the path to `v2.0.0`.
+Release channel remains `development` (`VERSION=1.2.1-dev`) until physical Windows 10/11 hardware verification (`W1–W7`) is completed. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the path to `v2.0.0`.
+
+## [1.2.1-dev] - 2026-12-04 (Full-Folder & Multi-File Music Library Import)
+
+### Added
+- **Full-Folder Music Library Import (`src/library/library.{h,cpp}`, `src/server/studio_server.cpp`, `ui/`)**:
+  - Added **Add Folder...** (`POST /api/library/pick-folder` via native Windows `IFileOpenDialog` `FOS_PICKFOLDERS` + `POST /api/library/import-folder`) with **Include subfolders** toggle (`recursive`, on by default).
+  - Automatically skips tracks already in the library (`skipped_existing`), sorts tracks deterministically, preserves folder-path auto-detection if pasted directly into the path box, and upgrades **Browse File...** (`POST /api/library/pick-file`) to support selecting multiple audio files at once.
+- **Windows Unicode Audio Path Fix (`src/audio/engine.cpp`, `src/library/library.cpp`)**:
+  - Switched WAV, MP3, and FLAC decoding (`dr_wav`, `dr_mp3`, `dr_flac`) and filesystem path conversion on Windows to UTF-16 wide APIs so songs and folders with accents or non-ASCII characters import cleanly.
 
 ## [1.2.0-dev] - 2026-11-29 (Bluetooth HFP Auto-Guard, BT Latency Memory & Live Speaker Meters)
 

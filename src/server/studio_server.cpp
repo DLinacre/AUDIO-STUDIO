@@ -20,6 +20,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <commdlg.h>
+#include <shobjidl.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 using sock_t = SOCKET;
@@ -877,7 +878,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "},\"update\":"
        << (bridge_.get_update_status_json
                ? bridge_.get_update_status_json()
-               : "{\"current_version\":\"1.2.0-dev\",\"current_channel\":\"development\",\"state\":\"idle\",\"update_available\":false,\"busy\":false,\"support_url\":\"https://www.paypal.me/dlinacre16\",\"site_url\":\"https://lin4cre-audio-studio.vercel.app\"}")
+               : "{\"current_version\":\"1.2.1-dev\",\"current_channel\":\"development\",\"state\":\"idle\",\"update_available\":false,\"busy\":false,\"support_url\":\"https://www.paypal.me/dlinacre16\",\"site_url\":\"https://lin4cre-audio-studio.vercel.app\"}")
        << "}";
     return json_resp(200, os.str());
   }
@@ -1508,31 +1509,174 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
 
   if (req.method == "POST" && req.path == "/api/library/pick-file") {
 #ifdef _WIN32
-    wchar_t file_buf[4096]{};
+    std::vector<wchar_t> file_buf(32768, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = nullptr;
     ofn.lpstrFilter = L"Audio Files (*.wav;*.mp3;*.flac)\0*.wav;*.mp3;*.flac\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = static_cast<DWORD>(sizeof(file_buf) / sizeof(file_buf[0]));
-    ofn.lpstrTitle = L"Import Audio Track into LIN4CRE Audio Studio";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    ofn.lpstrFile = file_buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(file_buf.size());
+    ofn.lpstrTitle = L"Import Audio Track(s) into LIN4CRE Audio Studio";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_NOCHANGEDIR;
     if (GetOpenFileNameW(&ofn)) {
-      std::string utf8_path = ytl::wide_to_utf8(file_buf);
-      return json_resp(200, "{\"ok\":true,\"cancelled\":false,\"file_path\":\"" +
-                                studio::library::json_escape(utf8_path) + "\"}");
+      std::vector<std::string> paths;
+      const wchar_t* p = file_buf.data();
+      std::wstring first(p);
+      p += first.size() + 1;
+      if (*p == L'\0') {
+        paths.push_back(ytl::wide_to_utf8(first));
+      } else {
+        fs::path dir(first);
+        while (*p != L'\0') {
+          std::wstring name(p);
+          paths.push_back(ytl::wide_to_utf8((dir / name).wstring()));
+          p += name.size() + 1;
+        }
+      }
+      std::ostringstream os;
+      os << "{\"ok\":true,\"cancelled\":false,\"file_path\":\""
+         << studio::library::json_escape(paths.empty() ? std::string() : paths.front())
+         << "\",\"file_paths\":[";
+      for (size_t i = 0; i < paths.size(); ++i) {
+        if (i > 0) os << ",";
+        os << "\"" << studio::library::json_escape(paths[i]) << "\"";
+      }
+      os << "]}";
+      return json_resp(200, os.str());
     }
-    return json_resp(200, "{\"ok\":true,\"cancelled\":true,\"file_path\":\"\"}");
+    return json_resp(200, "{\"ok\":true,\"cancelled\":true,\"file_path\":\"\",\"file_paths\":[]}");
 #else
     return json_error(503, "Native file picker requires Windows desktop. Enter the audio file path directly.");
 #endif
   }
 
+  if (req.method == "POST" && req.path == "/api/library/pick-folder") {
+#ifdef _WIN32
+    HRESULT hr_init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool did_init = SUCCEEDED(hr_init);
+    std::string chosen_utf8;
+    bool cancelled = true;
+    IFileOpenDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg));
+    if (SUCCEEDED(hr) && dlg) {
+      DWORD opts = 0;
+      if (SUCCEEDED(dlg->GetOptions(&opts))) {
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+      }
+      dlg->SetTitle(L"Select Music Folder to Import");
+      if (SUCCEEDED(dlg->Show(nullptr))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+          PWSTR wpath = nullptr;
+          if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &wpath)) && wpath) {
+            chosen_utf8 = ytl::wide_to_utf8(wpath);
+            cancelled = chosen_utf8.empty();
+            CoTaskMemFree(wpath);
+          }
+          item->Release();
+        }
+      }
+      dlg->Release();
+    }
+    if (did_init) CoUninitialize();
+    if (!SUCCEEDED(hr)) {
+      return json_error(500, "Could not open native Windows folder picker.");
+    }
+    return json_resp(200, "{\"ok\":true,\"cancelled\":" + std::string(cancelled ? "true" : "false") +
+                              ",\"folder_path\":\"" + studio::library::json_escape(chosen_utf8) + "\"}");
+#else
+    return json_error(503, "Native folder picker requires Windows desktop. Enter the folder path directly.");
+#endif
+  }
+
+  auto serialize_folder_result = [](const studio::library::FolderImportResult& res) {
+    std::ostringstream os;
+    os << "{\"ok\":true,\"is_folder\":true"
+       << ",\"folder_path\":\"" << studio::library::json_escape(res.folder_path) << "\""
+       << ",\"scanned_files\":" << res.scanned_files
+       << ",\"imported_count\":" << res.imported_count
+       << ",\"skipped_existing\":" << res.skipped_existing
+       << ",\"failed_count\":" << res.failed_count
+       << ",\"errors\":[";
+    for (size_t i = 0; i < res.errors.size(); ++i) {
+      if (i > 0) os << ",";
+      os << "\"" << studio::library::json_escape(res.errors[i]) << "\"";
+    }
+    os << "]}";
+    return os.str();
+  };
+
+  if (req.method == "POST" && req.path == "/api/library/import-folder") {
+    std::string folder = body_json.get_str("folder_path");
+    if (folder.empty()) folder = body_json.get_str("file_path");
+    if (folder.empty()) folder = body_json.get_str("path");
+    bool recursive = true;
+    if (const auto* r = body_json.find("recursive")) recursive = r->b;
+    studio::library::FolderImportResult res;
+    std::string err;
+    if (!library_.import_local_folder(folder, recursive, res, &err)) {
+      return json_error(400, err);
+    }
+    return json_resp(200, serialize_folder_result(res));
+  }
+
   if (req.method == "POST" && req.path == "/api/library/import") {
+    // Support batch multi-file array (`file_paths`) from multi-select file picker
+    if (const auto* arr = body_json.find("file_paths"); arr && arr->is_array() && !arr->arr.empty()) {
+      int imported = 0;
+      int failed = 0;
+      std::string last_title;
+      std::string last_err;
+      for (auto rit = arr->arr.rbegin(); rit != arr->arr.rend(); ++rit) {
+        if (!rit->is_string()) continue;
+        std::string p = rit->str;
+        std::string ext = ytl::to_lower_ascii(fs::path(p).extension().string());
+        if (ext != ".wav" && ext != ".mp3" && ext != ".flac") {
+          ++failed;
+          last_err = "Unsupported format: " + p;
+          continue;
+        }
+        studio::library::TrackEntry out;
+        std::string err;
+        if (library_.import_local_audio(p, "", "", out, &err)) {
+          ++imported;
+          last_title = out.title;
+        } else {
+          ++failed;
+          last_err = err;
+        }
+      }
+      if (imported == 0) {
+        return json_error(400, last_err.empty() ? "No valid audio files imported." : last_err);
+      }
+      std::ostringstream os;
+      os << "{\"ok\":true,\"is_batch\":true,\"imported_count\":" << imported
+         << ",\"failed_count\":" << failed
+         << ",\"title\":\"" << studio::library::json_escape(last_title) << "\"}";
+      return json_resp(200, os.str());
+    }
+
     std::string path = body_json.get_str("file_path");
+    std::error_code dec;
+#ifdef _WIN32
+    fs::path check_p(ytl::utf8_to_wide(path));
+#else
+    fs::path check_p(path);
+#endif
+    if (!path.empty() && fs::exists(check_p, dec) && fs::is_directory(check_p, dec)) {
+      bool recursive = true;
+      if (const auto* r = body_json.find("recursive")) recursive = r->b;
+      studio::library::FolderImportResult res;
+      std::string err;
+      if (!library_.import_local_folder(path, recursive, res, &err)) {
+        return json_error(400, err);
+      }
+      return json_resp(200, serialize_folder_result(res));
+    }
+
     std::string ext = ytl::to_lower_ascii(fs::path(path).extension().string());
     if (ext != ".wav" && ext != ".mp3" && ext != ".flac") {
-      return json_error(400, "Unsupported file format. Supported local audio formats: .wav, .mp3, .flac.");
+      return json_error(400, "Unsupported file format. Supported local audio formats: .wav, .mp3, .flac (or enter a folder path).");
     }
     std::string title = body_json.get_str("title");
     std::string artist = body_json.get_str("artist");

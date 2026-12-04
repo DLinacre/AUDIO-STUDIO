@@ -200,6 +200,12 @@ window.fetch = async (url, opts = {}) => {
   const u = String(url);
   if (u.startsWith("/api/state")) return makeJsonResponse(currentStatePayload);
   if (u.startsWith("/api/devices")) return makeJsonResponse(currentDevicesPayload);
+  if (u === "/api/library/pick-folder") {
+    return makeJsonResponse({ ok: true, cancelled: false, folder_path: "C:\\Music\\PartyMix" });
+  }
+  if (u === "/api/library/import-folder") {
+    return makeJsonResponse({ ok: true, is_folder: true, folder_path: "C:\\Music\\PartyMix", scanned_files: 12, imported_count: 10, skipped_existing: 2, failed_count: 0 });
+  }
   if (u.startsWith("/api/library")) {
     return makeJsonResponse({
       ok: true,
@@ -354,7 +360,13 @@ await window.refreshState();
 assert(window.document.getElementById("scenesBar").textContent.includes("Desk Only"), "Scene chip missing in #scenesBar");
 assert(!window.document.getElementById("railScenesWrap").classList.contains("hidden"), "Rail scenes wrap should show when scenes exist");
 assert(window.document.getElementById("importBrowseBtn"), "#importBrowseBtn missing");
+const importFolderBtn = window.document.getElementById("importFolderBtn");
+const importRecursiveChk = window.document.getElementById("importRecursiveChk");
+assert(importFolderBtn, "#importFolderBtn missing");
+assert(importRecursiveChk && importRecursiveChk.checked === true, "#importRecursiveChk should default checked");
+importFolderBtn.click();
 await wait(50);
+assert.equal(window.document.getElementById("importPathInput").value, "C:\\Music\\PartyMix", "Add Folder should populate #importPathInput");
 
 // 11. Verify v1.2.0 HFP Auto-Guard toggle, per-speaker live meters, BT Memory badge, and HFP Switch-to-Stereo banner
 const hfpChk = window.document.getElementById("hfpAutoGuardChk");

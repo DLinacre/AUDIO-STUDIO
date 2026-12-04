@@ -886,6 +886,58 @@ void test_bt_latency_memory_and_hfp_guard(const std::string& tmp_dir) {
   CHECK(restored);
 }
 
+void test_folder_and_batch_import(const std::string& tmp_dir) {
+  std::cout << "[Test] v1.2.1 Folder & Multi-File Library Import...\n";
+  const std::string music_root = tmp_dir + "/music_folder";
+  const std::string sub_dir = music_root + "/SubAlbum";
+  std::error_code ec;
+  fs::create_directories(sub_dir, ec);
+
+  std::vector<float> tone(48000 / 10 * 2, 0.1f);
+  CHECK(write_test_wav(music_root + "/01 Artist One - First Song.wav", 48000, tone));
+  CHECK(write_test_wav(music_root + "/02 Artist Two - Second Song.wav", 48000, tone));
+  CHECK(write_test_wav(sub_dir + "/03 Bonus Track.wav", 48000, tone));
+  {
+    std::ofstream bad(music_root + "/ignore_notes.txt");
+    bad << "not audio";
+  }
+
+  studio::audio::AudioEngine engine;
+  studio::library::MusicLibrary lib(tmp_dir + "/folder_lib");
+  lib.load();
+  studio::server::StudioServer srv(engine, lib, fs::current_path().string() + "/ui");
+  std::string host = "127.0.0.1:" + std::to_string(srv.port() ? srv.port() : 45000);
+
+  // 1. Non-recursive import: imports 2 top-level songs, ignores .txt and subfolder
+  auto r1 = srv.handle_http_request(
+      {"POST", "/api/library/import-folder", "", {{"host", host}, {"x-studio-token", srv.token()}},
+       std::string("{\"folder_path\":\"") + studio::library::json_escape(music_root) + "\",\"recursive\":false}"});
+  CHECK(r1.status == 200);
+  CHECK(r1.body.find("\"imported_count\":2") != std::string::npos);
+  CHECK(lib.list_tracks().size() == 2);
+
+  // 2. Recursive import via /api/library/import auto-detect: skips 2 existing, imports 1 from SubAlbum!
+  auto r2 = srv.handle_http_request(
+      {"POST", "/api/library/import", "", {{"host", host}, {"x-studio-token", srv.token()}},
+       std::string("{\"file_path\":\"") + studio::library::json_escape(music_root) + "\",\"recursive\":true}"});
+  CHECK(r2.status == 200);
+  CHECK(r2.body.find("\"is_folder\":true") != std::string::npos);
+  CHECK(r2.body.find("\"imported_count\":1") != std::string::npos);
+  CHECK(r2.body.find("\"skipped_existing\":2") != std::string::npos);
+  CHECK(lib.list_tracks().size() == 3);
+
+  // 3. Batch multi-file import (`file_paths`)
+  const std::string extra_wav = tmp_dir + "/batch_extra.wav";
+  CHECK(write_test_wav(extra_wav, 48000, tone));
+  auto r3 = srv.handle_http_request(
+      {"POST", "/api/library/import", "", {{"host", host}, {"x-studio-token", srv.token()}},
+       std::string("{\"file_paths\":[\"") + studio::library::json_escape(extra_wav) + "\"]}"});
+  CHECK(r3.status == 200);
+  CHECK(r3.body.find("\"is_batch\":true") != std::string::npos);
+  CHECK(r3.body.find("\"imported_count\":1") != std::string::npos);
+  CHECK(lib.list_tracks().size() == 4);
+}
+
 }  // namespace
 
 int main() {
@@ -903,6 +955,7 @@ int main() {
   test_speaker_scenes_and_soft_limiter(tmp_dir);
   test_zero_setup_troubleshooter(tmp_dir);
   test_bt_latency_memory_and_hfp_guard(tmp_dir);
+  test_folder_and_batch_import(tmp_dir);
 
   fs::remove_all(tmp_dir, ec);
   if (g_failures > 0) {

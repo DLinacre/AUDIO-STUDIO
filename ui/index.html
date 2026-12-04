@@ -89,7 +89,7 @@
 
         <div class="sidebar-footer">
           <canvas id="sidebarSpectrumCanvas" width="180" height="48" aria-label="Live audio spectrum"></canvas>
-          <div class="sidebar-ver mono" id="sidebarVersionTag">v1.2.0-dev</div>
+          <div class="sidebar-ver mono" id="sidebarVersionTag">v1.2.1-dev</div>
         </div>
       </aside>
 
@@ -475,10 +475,11 @@
                 <h2>Local Music Library</h2>
               </div>
               <div class="form-grid">
-                <label>Audio File Path (.wav, .mp3, .flac)
+                <label>Audio File or Folder Path (.wav, .mp3, .flac)
                   <div class="btn-row" style="gap:6px;">
-                    <input type="text" id="importPathInput" placeholder="C:\Music\song.mp3" style="flex:1; min-width:140px;" />
-                    <button class="btn btn-ghost btn-sm" id="importBrowseBtn" type="button">Browse...</button>
+                    <input type="text" id="importPathInput" placeholder="C:\Music or C:\Music\song.mp3" style="flex:1; min-width:140px;" />
+                    <button class="btn btn-ghost btn-sm" id="importBrowseBtn" type="button">Browse File...</button>
+                    <button class="btn btn-ghost btn-sm" id="importFolderBtn" type="button">Add Folder...</button>
                   </div>
                 </label>
                 <label>Title (optional)
@@ -489,7 +490,11 @@
                 </label>
               </div>
               <div class="btn-row" style="margin-top:10px;">
-                <button class="btn btn-primary btn-sm" id="importBtn" type="button">Import Track</button>
+                <button class="btn btn-primary btn-sm" id="importBtn" type="button">Import</button>
+                <label class="switch-row" style="font-size:12.5px;" title="Also scan inside subfolders when importing a music folder">
+                  <input type="checkbox" class="switch" id="importRecursiveChk" checked />
+                  <span>Include subfolders</span>
+                </label>
                 <input type="search" id="libSearchInput" placeholder="Filter library..." style="flex:1; min-width:160px;" />
               </div>
               <div id="libraryList" class="stack" style="margin-top:12px;"></div>
@@ -586,7 +591,7 @@
             <div class="card" id="updatesCard">
               <div class="card-head">
                 <h2>Updates</h2>
-                <span class="badge mono" id="updateVersionBadge">v1.2.0-dev</span>
+                <span class="badge mono" id="updateVersionBadge">v1.2.1-dev</span>
               </div>
               <p class="hint" id="updateStatusMsg">Ready to check GitHub Releases for SHA-256 verified updates.</p>
               <div class="update-meta mono" id="updateMetaLine">Channel: development &bull; Latest: -- &bull; SHA-256: --</div>

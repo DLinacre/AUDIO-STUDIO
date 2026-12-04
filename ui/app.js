@@ -1387,13 +1387,54 @@ if (saveSceneBtn) {
   });
 }
 
+function formatImportToast(res) {
+  if (res.is_folder) {
+    const parts = [`Imported ${res.imported_count || 0} track(s) from folder`];
+    if (res.skipped_existing > 0) parts.push(`${res.skipped_existing} already in library`);
+    if (res.failed_count > 0) parts.push(`${res.failed_count} skipped/failed`);
+    return parts.join(" · ");
+  }
+  if (res.is_batch) {
+    return `Imported ${res.imported_count || 0} selected track(s)` + (res.failed_count > 0 ? ` (${res.failed_count} failed)` : "");
+  }
+  return `Imported "${res.title}"`;
+}
+
 const importBrowseBtn = document.getElementById("importBrowseBtn");
 if (importBrowseBtn) {
   importBrowseBtn.addEventListener("click", async () => {
     try {
       const res = await api("POST", "/api/library/pick-file", {});
-      if (!res.cancelled && res.file_path) {
+      if (!res.cancelled && Array.isArray(res.file_paths) && res.file_paths.length > 1) {
+        showToast(`Importing ${res.file_paths.length} selected audio files...`);
+        const imp = await api("POST", "/api/library/import", { file_paths: res.file_paths });
+        showToast(formatImportToast(imp));
+        refreshLibrary();
+      } else if (!res.cancelled && res.file_path) {
         document.getElementById("importPathInput").value = res.file_path;
+      }
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  });
+}
+
+const importFolderBtn = document.getElementById("importFolderBtn");
+if (importFolderBtn) {
+  importFolderBtn.addEventListener("click", async () => {
+    try {
+      const res = await api("POST", "/api/library/pick-folder", {});
+      if (!res.cancelled && res.folder_path) {
+        document.getElementById("importPathInput").value = res.folder_path;
+        const recursiveChk = document.getElementById("importRecursiveChk");
+        const recursive = recursiveChk ? recursiveChk.checked : true;
+        showToast("Scanning & importing folder...");
+        const imp = await api("POST", "/api/library/import-folder", {
+          folder_path: res.folder_path,
+          recursive
+        });
+        showToast(formatImportToast(imp));
+        refreshLibrary();
       }
     } catch (e) {
       showToast(e.message, true);
@@ -1403,12 +1444,14 @@ if (importBrowseBtn) {
 
 document.getElementById("importBtn").addEventListener("click", async () => {
   try {
+    const recursiveChk = document.getElementById("importRecursiveChk");
     const res = await api("POST", "/api/library/import", {
       file_path: document.getElementById("importPathInput").value.trim(),
       title: document.getElementById("importTitleInput").value.trim(),
-      artist: document.getElementById("importArtistInput").value.trim()
+      artist: document.getElementById("importArtistInput").value.trim(),
+      recursive: recursiveChk ? recursiveChk.checked : true
     });
-    showToast(`Imported "${res.title}"`);
+    showToast(formatImportToast(res));
     refreshLibrary();
   } catch (e) { showToast(e.message, true); }
 });
@@ -1538,7 +1581,7 @@ refreshCopilotStatus();
 
 function renderUpdateStatus(upd, settings) {
   if (!upd) return;
-  const ver = upd.current_version || "1.2.0-dev";
+  const ver = upd.current_version || "1.2.1-dev";
   const chan = upd.current_channel || "development";
   const verTag = document.getElementById("sidebarVersionTag");
   const badge = document.getElementById("updateVersionBadge");
