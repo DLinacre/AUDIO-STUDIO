@@ -1202,11 +1202,15 @@ void AudioEngine::distribute_stereo_to_slots(const float* stereo,
   EngineMode cur_mode = mode();
 
   // First pass (brief per-slot read): find slowest enabled pipeline latency in StudioTransport
+  // and detect whether the capture primary itself is Bluetooth (requiring extra jitter headroom).
   double max_pipeline_ms = 0.0;
-  if (cur_mode == EngineMode::StudioTransport) {
-    for (const auto& s : dist_slots_cache_) {
-      std::lock_guard<std::mutex> sl(s->mu);
-      if (!s->cfg.enabled) continue;
+  bool primary_is_bt = false;
+  for (const auto& s : dist_slots_cache_) {
+    std::lock_guard<std::mutex> sl(s->mu);
+    if (!primary_id.empty() && s->cfg.id == primary_id && s->cfg.is_bluetooth) {
+      primary_is_bt = true;
+    }
+    if (cur_mode == EngineMode::StudioTransport && s->cfg.enabled) {
       double p = s->endpoint_latency_ms + s->cfg.bluetooth_latency_ms;
       if (p > max_pipeline_ms) max_pipeline_ms = p;
     }
@@ -1219,7 +1223,7 @@ void AudioEngine::distribute_stereo_to_slots(const float* stereo,
     if (cur_mode == EngineMode::LoopbackMirror && s->cfg.id == primary_id) continue;
 
     uint32_t out_sr = s->format.sample_rate > 0 ? s->format.sample_rate : source_sr;
-    double base_target_ms = 20.0;
+    double base_target_ms = (s->cfg.is_bluetooth || primary_is_bt) ? 45.0 : 20.0;
     double extra_delay_ms = 0.0;
     if (cur_mode == EngineMode::StudioTransport) {
       double my_pipeline = s->endpoint_latency_ms + s->cfg.bluetooth_latency_ms;

@@ -89,7 +89,7 @@
 
         <div class="sidebar-footer">
           <canvas id="sidebarSpectrumCanvas" width="180" height="48" aria-label="Live audio spectrum"></canvas>
-          <div class="sidebar-ver mono" id="sidebarVersionTag">v1.1.0-dev</div>
+          <div class="sidebar-ver mono" id="sidebarVersionTag">v1.1.1-dev</div>
         </div>
       </aside>
 
@@ -285,6 +285,7 @@
             <div id="discoveredBtBanner" class="bt-discovery-strip">
               Checking connected Bluetooth &amp; audio devices...
             </div>
+            <div id="routingAdviceBanner" class="bt-advice-strip hidden"></div>
 
             <div class="scenes-panel">
               <div class="scenes-input-row">
@@ -511,43 +512,65 @@
         <section class="tab-panel" id="tab-copilot">
           <div class="card">
             <div class="card-head">
-              <h2>Audio Troubleshooter</h2>
-              <label class="switch-row">
-                <input type="checkbox" class="switch" id="copilotEnableChk" />
-                <span>Enable Local AI</span>
-              </label>
-            </div>
-            <p class="hint" id="copilotProbeInfo">Checking local diagnostic &amp; AI availability...</p>
-            <div class="form-grid" style="margin-bottom:12px;">
-              <label>Backend
-                <select id="copilotBackendSelect">
-                  <option value="diagnostic_only">Offline Diagnostics Only</option>
-                  <option value="ollama">Ollama (Local)</option>
-                  <option value="llama_cpp">llama.cpp (Local)</option>
-                </select>
-              </label>
-              <label>Local Endpoint
-                <input type="text" id="copilotEndpointInput" placeholder="http://127.0.0.1:11434" />
-              </label>
-              <label>Model (optional)
-                <input type="text" id="copilotModelInput" placeholder="e.g. qwen3.5:0.8b" />
-              </label>
-              <div style="display:flex; align-items:flex-end;">
-                <button class="btn btn-ghost btn-sm" id="copilotSaveCfgBtn" type="button">Save AI Config</button>
+              <div>
+                <h2>Built-in Audio Troubleshooter</h2>
+                <div class="hint" style="margin-top:4px;">
+                  Automatically diagnoses your speakers, Bluetooth, dropouts, and lyrics — works 100% offline with zero setup.
+                </div>
               </div>
+              <span class="badge badge-ok" id="troubleshooterReadyBadge">Offline &middot; Ready</span>
             </div>
-            <div class="btn-row" style="flex-wrap:wrap; margin-bottom:10px;">
+
+            <div class="btn-row" style="flex-wrap:wrap; margin:12px 0 10px;">
+              <button class="btn btn-primary btn-sm copilot-q" type="button" data-q="I turned on both speakers, why is it still only playing from one?">Only playing from one speaker?</button>
+              <button class="btn btn-ghost btn-sm copilot-q" type="button" data-q="Can you help me set up this app properly?">Help me set up two speakers</button>
               <button class="btn btn-ghost btn-sm copilot-q" type="button" data-q="Why is my Bluetooth speaker behind the main speaker?">Bluetooth behind?</button>
               <button class="btn btn-ghost btn-sm copilot-q" type="button" data-q="Why have I lost audio?">No audio?</button>
               <button class="btn btn-ghost btn-sm copilot-q" type="button" data-q="Why does this sound distorted?">Distorted sound?</button>
               <button class="btn btn-ghost btn-sm copilot-q" type="button" data-q="Why are the lyrics or desktop overlay not working?">Desktop lyrics issue?</button>
             </div>
             <div class="btn-row">
-              <input type="text" id="copilotQuestionInput" placeholder="Describe an audio, Bluetooth, or lyrics issue..." style="flex:1;" />
-              <button class="btn btn-primary btn-sm" id="copilotAskBtn" type="button">Diagnose</button>
+              <input type="text" id="copilotQuestionInput" placeholder="Ask a plain question (e.g. &quot;Why is my second speaker quiet?&quot;)" style="flex:1;" />
+              <button class="btn btn-primary btn-sm" id="copilotAskBtn" type="button">Check &amp; Diagnose</button>
             </div>
-            <pre class="copilot-output" id="copilotAnswerBox">Select a quick issue above or describe what is happening. Repairs are only applied when you confirm.</pre>
+            <pre class="copilot-output" id="copilotAnswerBox">Click a quick question above or type what is happening — Audio Studio will inspect your speakers and give step-by-step help right away (no external AI required).</pre>
             <div class="btn-row" id="copilotActionsRow" style="margin-top:10px;"></div>
+
+            <details class="advanced-ai-details hidden" id="copilotTechDetails" style="margin-top:12px;">
+              <summary>Technical Diagnostics (for support)</summary>
+              <pre class="copilot-output" id="copilotRawDiag" style="margin-top:8px;"></pre>
+            </details>
+
+            <details class="advanced-ai-details" style="margin-top:14px;">
+              <summary>Optional: Connect Local AI (Ollama / llama.cpp &mdash; Not Required)</summary>
+              <div style="margin-top:10px;">
+                <div class="btn-row" style="justify-content:space-between; margin-bottom:8px;">
+                  <span class="hint" id="copilotProbeInfo" style="margin:0;">Optional local AI status</span>
+                  <label class="switch-row">
+                    <input type="checkbox" class="switch" id="copilotEnableChk" />
+                    <span>Use Local AI Model</span>
+                  </label>
+                </div>
+                <div class="form-grid">
+                  <label>Backend
+                    <select id="copilotBackendSelect">
+                      <option value="diagnostic_only">Built-in Offline Troubleshooter (Default)</option>
+                      <option value="ollama">Ollama (Local)</option>
+                      <option value="llama_cpp">llama.cpp (Local)</option>
+                    </select>
+                  </label>
+                  <label>Local Endpoint
+                    <input type="text" id="copilotEndpointInput" placeholder="http://127.0.0.1:11434" />
+                  </label>
+                  <label>Model (optional)
+                    <input type="text" id="copilotModelInput" placeholder="e.g. qwen3.5:0.8b" />
+                  </label>
+                  <div style="display:flex; align-items:flex-end;">
+                    <button class="btn btn-ghost btn-sm" id="copilotSaveCfgBtn" type="button">Save AI Config</button>
+                  </div>
+                </div>
+              </div>
+            </details>
           </div>
         </section>
 
@@ -557,7 +580,7 @@
             <div class="card" id="updatesCard">
               <div class="card-head">
                 <h2>Updates</h2>
-                <span class="badge mono" id="updateVersionBadge">v1.1.0-dev</span>
+                <span class="badge mono" id="updateVersionBadge">v1.1.1-dev</span>
               </div>
               <p class="hint" id="updateStatusMsg">Ready to check GitHub Releases for SHA-256 verified updates.</p>
               <div class="update-meta mono" id="updateMetaLine">Channel: development &bull; Latest: -- &bull; SHA-256: --</div>

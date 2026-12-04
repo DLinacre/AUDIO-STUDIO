@@ -859,7 +859,7 @@ HttpResponse StudioServer::route_api(const HttpRequest& req) {
        << "},\"update\":"
        << (bridge_.get_update_status_json
                ? bridge_.get_update_status_json()
-               : "{\"current_version\":\"1.1.0-dev\",\"current_channel\":\"development\",\"state\":\"idle\",\"update_available\":false,\"busy\":false,\"support_url\":\"https://www.paypal.me/dlinacre16\",\"site_url\":\"https://lin4cre-audio-studio.vercel.app\"}")
+               : "{\"current_version\":\"1.1.1-dev\",\"current_channel\":\"development\",\"state\":\"idle\",\"update_available\":false,\"busy\":false,\"support_url\":\"https://www.paypal.me/dlinacre16\",\"site_url\":\"https://lin4cre-audio-studio.vercel.app\"}")
        << "}";
     return json_resp(200, os.str());
   }

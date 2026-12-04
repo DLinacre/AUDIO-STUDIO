@@ -1,7 +1,19 @@
 # Changelog
 
 All notable changes to **LIN4CRE Audio Studio** are documented in this file.
-Release channel remains `development` (`VERSION=1.1.0-dev`) until physical Windows 10/11 hardware verification (`W1–W7`) is completed. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the path to `v2.0.0`.
+Release channel remains `development` (`VERSION=1.1.1-dev`) until physical Windows 10/11 hardware verification (`W1–W7`) is completed. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the path to `v2.0.0`.
+
+## [1.1.1-dev] - 2026-11-29 (Bluetooth Clock Stability & Zero-Setup Troubleshooter)
+
+### Fixed
+- **Bluetooth Clock Jitter & Secondary Speaker Underruns (`src/audio/dsp.cpp`, `src/audio/engine.cpp`, `src/audio/wasapi_backend.cpp`)**:
+  - Tightened `AudioClockTracker::push_sample()` window (`>= 1.0s`) and quartz drift bounds (`+/- 1,500 ppm` / `0.9985..1.0015`) so bursty Bluetooth A2DP `IAudioClock::GetPosition` ticks (previously seen as `-4609 ppm`) no longer poison the primary reference rate and starve secondary speakers (`3,678+` underruns).
+  - Increased resampler target buffer headroom from `20 ms` to `45 ms` whenever either the primary capture source or target speaker is Bluetooth, and preserved exact idle fallback silence duration in `run_capture_loop`.
+- **Zero-Setup Offline Audio Troubleshooter (`src/copilot/copilot.cpp`, `src/library/library.h`, `ui/`)**:
+  - Switched default Troubleshooter mode to `"diagnostic_only"` (`Offline · Ready`) so users never need Ollama or any external AI to diagnose setup or speaker issues.
+  - Added plain-English setup and multi-speaker diagnosis (detecting paused engine, muted output, high buffer underruns on enabled speakers, dual-Bluetooth radio contention, offline speakers, and Hands-Free profile) with one-click **Re-Sync Audio Speakers** and **Play Test Chime** actions.
+  - Moved optional local AI (`Ollama` / `llama.cpp`) settings into a collapsed **Optional: Connect Local AI** `<details>` panel and moved raw diagnostic telemetry into a collapsible **Technical Diagnostics** section.
+  - Added an inline **Dual-Bluetooth / Dropout** guidance banner in **Speakers & Sync** and ensured the sidebar Bluetooth badge accurately shows active Bluetooth outputs (`N BT`).
 
 ## [1.1.0-dev] - 2026-11-29 (Speaker Scenes, Master Trim & Studio Ergonomics)
 

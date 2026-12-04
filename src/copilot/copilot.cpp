@@ -285,6 +285,136 @@ CopilotResponse analyze_deterministic(const std::string& question,
   bool asked_balance = has_any(q, {"left", "right", "quieter", "louder", "balance", "mono", "channel", "pan"});
   bool asked_karaoke = has_any(q, {"karaoke", "vocal", "instrumental", "out of sync", "mic"});
   bool asked_lyrics = has_any(q, {"lyric", "wrong song", "words", "desktop", "wallpaper"});
+  bool asked_setup = has_any(q, {"setup", "set up", "properly", "help", "how", "start", "guide",
+                                  "both", "same one", "one speaker", "two speaker", "second speaker",
+                                  "not playing", "mirror", "working", "two"});
+
+  // 0. Setup & multi-speaker troubleshooting (plain-English guidance, zero Ollama required)
+  if (asked_setup || (!asked_bt && !asked_distort && !asked_lost && !asked_balance && !asked_karaoke && !asked_lyrics)) {
+    int enabled_count = 0;
+    int secondary_enabled = 0;
+    int active_enabled = 0;
+    std::vector<std::string> enabled_bt_names;
+    std::vector<std::string> underrun_notes;
+    std::vector<std::string> offline_notes;
+    std::vector<std::string> handsfree_notes;
+
+    for (const auto& ep : diag.endpoints) {
+      if (!ep.enabled) continue;
+      ++enabled_count;
+      const bool is_primary = (!diag.primary_device_id.empty() && ep.id == diag.primary_device_id);
+      if (!is_primary) ++secondary_enabled;
+      if (ep.state == studio::audio::EndpointState::Active) {
+        ++active_enabled;
+      } else {
+        offline_notes.push_back("\"" + ep.name + "\" (" +
+                                studio::audio::endpoint_state_name(ep.state) +
+                                (ep.last_error.empty() ? "" : (": " + ep.last_error)) + ")");
+      }
+      if (ep.is_bluetooth) enabled_bt_names.push_back(ep.name);
+      if (ep.is_hands_free) handsfree_notes.push_back(ep.name);
+      if (ep.underruns > 20) {
+        underrun_notes.push_back("\"" + ep.name + "\" has " + std::to_string(ep.underruns) + " buffer underruns");
+      }
+    }
+
+    ans << "Here is what I found on your PC right now (using the built-in offline troubleshooter):\n\n";
+    if (!diag.primary_device_name.empty()) {
+      ans << "• Current main Windows speaker: " << diag.primary_device_name << "\n";
+    }
+    ans << "• Speakers turned ON: " << enabled_count << " (" << active_enabled << " active)\n";
+    ans << "• Audio mode: "
+        << (diag.mode == studio::audio::EngineMode::LoopbackMirror ? "Windows Audio Mirror (captures Spotify/YouTube/browser)" : "Studio Player")
+        << "\n\n";
+
+    bool found_issue = false;
+    if (diag.paused) {
+      found_issue = true;
+      ans << "Issue found: The audio engine is currently PAUSED. Click \"Resume Audio Engine\" below.\n";
+      resp.suggested_actions.push_back({
+          "resume_engine",
+          "Resume Audio Engine",
+          "Unpauses the audio engine immediately.",
+          "",
+          false
+      });
+    }
+    if (diag.master_muted || diag.master_volume < 0.05f) {
+      found_issue = true;
+      ans << "Issue found: Master volume is muted or near 0%. Click \"Reset Speakers to 100%\" below.\n";
+      resp.suggested_actions.push_back({
+          "reset_channel_balance",
+          "Unmute & Reset Speakers to 100%",
+          "Unmutes speakers and restores 100% stereo volume.",
+          "",
+          true
+      });
+    }
+    if (!underrun_notes.empty()) {
+      found_issue = true;
+      ans << "Issue found: ";
+      for (size_t i = 0; i < underrun_notes.size(); ++i) {
+        if (i > 0) ans << "; ";
+        ans << underrun_notes[i];
+      }
+      ans << ". This means audio packets are running dry before reaching that speaker, which causes dropouts or silence.\n";
+    }
+    if (enabled_bt_names.size() >= 2) {
+      found_issue = true;
+      ans << "Important Bluetooth tip: You have " << enabled_bt_names.size()
+          << " Bluetooth speakers enabled at the same time (";
+      for (size_t i = 0; i < enabled_bt_names.size(); ++i) {
+        if (i > 0) ans << " + ";
+        ans << "\"" << enabled_bt_names[i] << "\"";
+      }
+      ans << "). Most Windows PCs share a single Bluetooth radio and cannot stream full stereo audio to two Bluetooth devices simultaneously — one speaker often starves or stays quiet.\n"
+          << "-> Best fix: Use one wired/USB speaker (3.5mm, HDMI, or USB) together with one Bluetooth speaker, or click \"Re-Sync Audio Speakers\" below to re-buffer.\n";
+    }
+    if (!handsfree_notes.empty()) {
+      found_issue = true;
+      ans << "Heads-up: \"" << handsfree_notes.front()
+          << "\" is using the low-quality Hands-Free headset profile. Turn it off and enable the \"Stereo\" / \"Headphones\" entry instead if available.\n";
+    }
+    if (!offline_notes.empty()) {
+      found_issue = true;
+      ans << "Offline speaker(s): ";
+      for (size_t i = 0; i < offline_notes.size(); ++i) {
+        if (i > 0) ans << ", ";
+        ans << offline_notes[i];
+      }
+      ans << ". Make sure the speaker is powered on and connected to Windows, then click \"Re-Sync Audio Speakers\".\n";
+    }
+    if (!found_issue && diag.mode == studio::audio::EngineMode::LoopbackMirror && secondary_enabled == 0) {
+      found_issue = true;
+      ans << "Why only one speaker is playing: Only your main Windows speaker is currently enabled. "
+          << "Open the Speakers tab and turn ON the switch for a second speaker.\n";
+    }
+    if (!found_issue && diag.mode == studio::audio::EngineMode::LoopbackMirror && !diag.receiving_audio) {
+      ans << "No music is currently playing on Windows — start Spotify, YouTube, or any app, or click \"Play Test Chime\" below to verify both speakers.\n";
+    } else if (!found_issue) {
+      ans << "Everything looks connected! If you still only hear one speaker, click \"Re-Sync Audio Speakers\" and then \"Play Test Chime\" below.\n";
+    }
+
+    ans << "\nQuick 3-step setup:\n"
+        << "1. Play music on Windows (Spotify, YouTube, browser) or load a track in Karaoke.\n"
+        << "2. In the Speakers panel on the right, turn ON the extra speaker(s) you want to hear.\n"
+        << "3. Click \"Play Test Chime\" to confirm sound comes out of every selected speaker.\n";
+
+    resp.suggested_actions.push_back({
+        "reinit_endpoints",
+        "Re-Sync Audio Speakers",
+        "Rebuilds speaker buffers and re-checks Windows audio devices cleanly.",
+        "",
+        false
+    });
+    resp.suggested_actions.push_back({
+        "trigger_sync_tone",
+        "Play Test Chime",
+        "Plays a short left/right test chime through all enabled speakers.",
+        "",
+        false
+    });
+  }
 
   // 1. Bluetooth / speaker timing analysis
   if (asked_bt) {
@@ -380,10 +510,10 @@ CopilotResponse analyze_deterministic(const std::string& question,
     }
     resp.suggested_actions.push_back({
         "reinit_endpoints",
-        "Reinitialize Audio Endpoints",
-        "Requests clean WASAPI re-enumeration and clock recalibration for all active speakers.",
+        "Re-Sync Audio Speakers",
+        "Rebuilds speaker buffers and re-checks Windows audio devices cleanly.",
         "",
-        true
+        false
     });
   }
 
@@ -430,6 +560,19 @@ CopilotResponse analyze_deterministic(const std::string& question,
   if (ans.str().empty()) {
     ans << "Audio Studio Diagnostics Summary:\n" << resp.diagnostic_summary
         << "\nAsk specifically about Bluetooth delay, distortion, lost audio, channel balance, karaoke sync, or desktop lyrics for targeted repairs.";
+  }
+
+  // Deduplicate suggested actions by id while preserving order
+  {
+    std::vector<SuggestedRepairAction> dedup;
+    for (const auto& a : resp.suggested_actions) {
+      bool seen = false;
+      for (const auto& d : dedup) {
+        if (d.id == a.id) { seen = true; break; }
+      }
+      if (!seen) dedup.push_back(a);
+    }
+    resp.suggested_actions = std::move(dedup);
   }
 
   resp.answer = ans.str();

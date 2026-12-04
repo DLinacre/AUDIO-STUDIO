@@ -1,5 +1,5 @@
 #define MyAppName "LIN4CRE Audio Studio"
-#define MyAppVersion "1.1.0-dev"
+#define MyAppVersion "1.1.1-dev"
 #define MyAppPublisher "LIN4CRE"
 #define MyAppURL "https://lin4cre-audio-studio.vercel.app"
 #define MyAppRepoURL "https://github.com/DLinacre/AUDIO-STUDIO"

@@ -240,9 +240,13 @@ function renderRailDevices(endpoints, devices, stateObj = null) {
 
   const navBtEl = document.getElementById("navBtCount");
   if (navBtEl) {
-    navBtEl.textContent = adapterState === "no_adapter"
-      ? "No BT"
-      : (adapterState === "disabled" ? "BT Off" : `${btConnected.length} BT`);
+    if (btConnected.length > 0) {
+      navBtEl.textContent = `${btConnected.length} BT`;
+    } else {
+      navBtEl.textContent = adapterState === "no_adapter"
+        ? "No BT"
+        : (adapterState === "disabled" ? "BT Off" : `${btConnected.length} BT`);
+    }
   }
 
   const diagBtEl = document.getElementById("railDiagBtCount");
@@ -294,6 +298,39 @@ function renderRailDevices(endpoints, devices, stateObj = null) {
       row.appendChild(el("span", "hint", "Pair a Bluetooth speaker in Windows Settings and click Scan Devices."));
     }
     btBanner.appendChild(row);
+  }
+
+  const adviceBanner = document.getElementById("routingAdviceBanner");
+  if (adviceBanner) {
+    const enabledBt = rows.filter(r => r.enabled && r.is_bluetooth);
+    const starvedEps = rows.filter(r => r.enabled && Number(r.underruns || 0) > 25);
+    if (enabledBt.length >= 2 || starvedEps.length > 0) {
+      adviceBanner.textContent = "";
+      adviceBanner.classList.remove("hidden");
+      const msgWrap = el("div");
+      if (enabledBt.length >= 2) {
+        msgWrap.appendChild(el("strong", "", "Dual-Bluetooth tip: "));
+        msgWrap.appendChild(document.createTextNode(
+          `You have ${enabledBt.length} Bluetooth speakers enabled at once. Most Windows PCs share one Bluetooth radio, which can starve the 2nd headset/speaker. For reliable two-speaker playback, pair 1 wired/USB speaker with 1 Bluetooth speaker, or click Re-Sync.`));
+      } else {
+        const s0 = starvedEps[0];
+        msgWrap.appendChild(el("strong", "", "Audio dropout detected: "));
+        msgWrap.appendChild(document.createTextNode(
+          `"${s0.name || s0.id}" reported ${s0.underruns} buffer underruns. Click Re-Sync Speakers to rebuild its audio buffer.`));
+      }
+      const resyncBtn = el("button", "btn btn-primary btn-sm", "Re-Sync Speakers");
+      resyncBtn.type = "button";
+      resyncBtn.addEventListener("click", () => {
+        api("POST", "/api/copilot/apply", { action_id: "reinit_endpoints" })
+          .then(r => { showToast(r.message || "Speakers re-synced."); refreshState(); })
+          .catch(handleApiErr);
+      });
+      adviceBanner.appendChild(msgWrap);
+      adviceBanner.appendChild(resyncBtn);
+    } else {
+      adviceBanner.classList.add("hidden");
+      adviceBanner.textContent = "";
+    }
   }
 
   if (!list) return;
@@ -1310,11 +1347,21 @@ document.getElementById("queueClearBtn").addEventListener("click", () =>
 async function askCopilot(question) {
   const box = document.getElementById("copilotAnswerBox");
   const actRow = document.getElementById("copilotActionsRow");
+  const techDetails = document.getElementById("copilotTechDetails");
+  const rawDiag = document.getElementById("copilotRawDiag");
   actRow.textContent = "";
   try {
     const res = await api("POST", "/api/copilot/ask", { question });
-    const fullText = `[${res.model_used}]\n\n${res.answer}\n\n--- Diagnostics ---\n${res.diagnostic_summary}`;
-    box.textContent = fullText;
+    const header = res.used_local_llm ? `[Local AI: ${res.model_used}]\n\n` : "";
+    box.textContent = `${header}${res.answer}`;
+    if (techDetails && rawDiag) {
+      if (res.diagnostic_summary) {
+        rawDiag.textContent = res.diagnostic_summary;
+        techDetails.classList.remove("hidden");
+      } else {
+        techDetails.classList.add("hidden");
+      }
+    }
 
     (res.suggested_actions || []).forEach(a => {
       const b = document.createElement("button");
@@ -1339,6 +1386,12 @@ async function askCopilot(question) {
 document.querySelectorAll(".copilot-q").forEach(b => b.addEventListener("click", () => askCopilot(b.dataset.q)));
 document.getElementById("copilotAskBtn").addEventListener("click", () =>
   askCopilot(document.getElementById("copilotQuestionInput").value.trim()));
+document.getElementById("copilotQuestionInput").addEventListener("keydown", e => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    askCopilot(e.target.value.trim());
+  }
+});
 
 document.getElementById("copilotEnableChk").addEventListener("change", e =>
   api("POST", "/api/settings", { copilot_enabled: e.target.checked })
@@ -1399,9 +1452,9 @@ function refreshCopilotStatus() {
             : "Not configured — set local whisper-cli.exe and GGML model paths below.");
     }
     document.getElementById("copilotProbeInfo").textContent =
-      `Ollama (${d.ollama_endpoint || "127.0.0.1:11434"}): ${d.ollama_reachable ? "Connected (" + (d.installed_models || []).join(", ") + ")" : "Offline"} · ` +
-      `llama.cpp (${d.llama_cpp_endpoint || "127.0.0.1:8080"}): ${d.llama_cpp_reachable ? "Connected" : "Offline"} · ` +
-      `Windows Speech: ${d.speech_available ? "Ready" : "Windows-only"}`;
+      `Built-in Offline Troubleshooter: Ready (no AI required). Optional local AI — ` +
+      `Ollama (${d.ollama_endpoint || "127.0.0.1:11434"}): ${d.ollama_reachable ? "Connected (" + (d.installed_models || []).join(", ") + ")" : "Not running"} · ` +
+      `llama.cpp (${d.llama_cpp_endpoint || "127.0.0.1:8080"}): ${d.llama_cpp_reachable ? "Connected" : "Not running"}`;
   }).catch(err => {
     const probe = document.getElementById("copilotProbeInfo");
     if (probe) probe.textContent = `Status unavailable: ${err.message}`;
@@ -1411,7 +1464,7 @@ refreshCopilotStatus();
 
 function renderUpdateStatus(upd, settings) {
   if (!upd) return;
-  const ver = upd.current_version || "1.1.0-dev";
+  const ver = upd.current_version || "1.1.1-dev";
   const chan = upd.current_channel || "development";
   const verTag = document.getElementById("sidebarVersionTag");
   const badge = document.getElementById("updateVersionBadge");

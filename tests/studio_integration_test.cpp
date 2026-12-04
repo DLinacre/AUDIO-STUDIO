@@ -772,6 +772,38 @@ void test_speaker_scenes_and_soft_limiter(const std::string& tmp_dir) {
   CHECK(pick_r.status == 503);
 }
 
+void test_zero_setup_troubleshooter(const std::string& tmp_dir) {
+  std::cout << "[Test] Zero-setup offline troubleshooter (no Ollama needed)...\n";
+  studio::library::MusicLibrary lib(tmp_dir + "/zero_setup_lib");
+  auto defaults = lib.get_settings();
+  CHECK(!defaults.copilot_enabled);
+  CHECK(defaults.copilot_backend == "diagnostic_only");
+
+  studio::audio::AudioEngine engine;
+  engine.set_mode(studio::audio::EngineMode::LoopbackMirror);
+  studio::audio::OutputEndpointConfig bt1;
+  bt1.id = "sk100"; bt1.name = "Headphones (SK100)"; bt1.enabled = true; bt1.is_primary = true; bt1.is_bluetooth = true;
+  studio::audio::OutputEndpointConfig bt2;
+  bt2.id = "edifier"; bt2.name = "Headphones (EDIFIER R1280DBs)"; bt2.enabled = true; bt2.is_primary = false; bt2.is_bluetooth = true;
+  engine.upsert_endpoint_config(bt1);
+  engine.upsert_endpoint_config(bt2);
+
+  studio::audio::EngineDiagnostics diag = engine.get_diagnostics();
+  diag.primary_device_id = "sk100";
+  diag.primary_device_name = "Headphones (SK100)";
+  for (auto& ep : diag.endpoints) {
+    if (ep.id == "edifier") ep.underruns = 3678;
+  }
+
+  auto resp = studio::copilot::ask_copilot("Can you help me set up this app properly?", diag, {}, defaults);
+  CHECK(!resp.used_local_llm);
+  CHECK(resp.answer.find("Ollama") == std::string::npos);
+  CHECK(resp.answer.find("EDIFIER R1280DBs") != std::string::npos);
+  CHECK(resp.answer.find("3678") != std::string::npos);
+  CHECK(resp.answer.find("Bluetooth") != std::string::npos);
+  CHECK(!resp.suggested_actions.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -787,6 +819,7 @@ int main() {
   test_copilot_local_backends_and_security(tmp_dir);
   test_updater_manifest_sha256_and_routes(tmp_dir);
   test_speaker_scenes_and_soft_limiter(tmp_dir);
+  test_zero_setup_troubleshooter(tmp_dir);
 
   fs::remove_all(tmp_dir, ec);
   if (g_failures > 0) {
