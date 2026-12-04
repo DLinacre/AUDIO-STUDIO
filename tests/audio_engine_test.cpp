@@ -1176,9 +1176,23 @@ void test_bluetooth_clock_jitter_rejection_and_headroom() {
     if (ep.id == "bt-mir") {
       checked_mir = true;
       assert(ep.underruns == 0);
+      assert(ep.peak_left > 0.1f && ep.peak_right > 0.1f);
     }
   }
   assert(checked_mir);
+
+  // Verify per-speaker meter decays smoothly toward 0 when muted
+  mir.dsp.muted = true;
+  engine.upsert_endpoint_config(mir);
+  for (int i = 0; i < 18; ++i) {
+    engine.pull_endpoint_audio("bt-mir", 441, 0.01 * (i + 1), reinterpret_cast<uint8_t*>(out.data()), fmt, &silent);
+  }
+  auto diag_muted = engine.get_diagnostics();
+  for (const auto& ep : diag_muted.endpoints) {
+    if (ep.id == "bt-mir") {
+      assert(ep.peak_left < 0.01f && ep.peak_right < 0.01f);
+    }
+  }
 }
 
 }  // namespace

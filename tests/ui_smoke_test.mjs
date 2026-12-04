@@ -356,6 +356,22 @@ assert(!window.document.getElementById("railScenesWrap").classList.contains("hid
 assert(window.document.getElementById("importBrowseBtn"), "#importBrowseBtn missing");
 await wait(50);
 
+// 11. Verify v1.2.0 HFP Auto-Guard toggle, per-speaker live meters, BT Memory badge, and HFP Switch-to-Stereo banner
+const hfpChk = window.document.getElementById("hfpAutoGuardChk");
+assert(hfpChk && hfpChk.checked === true, "Expected #hfpAutoGuardChk checked by default");
+currentStatePayload.endpoints[1].enabled = true;
+currentStatePayload.endpoints[1].is_hands_free = true;
+currentStatePayload.endpoints[1].bt_latency_source = "memory";
+currentStatePayload.endpoints[1].peak_left = 0.64;
+currentStatePayload.endpoints[1].peak_right = 0.58;
+await window.refreshState();
+const epMeterL = window.document.querySelector('[data-ep-meter-l="ep-bt-2"]');
+assert(epMeterL && epMeterL.style.width === "64%", `Expected 64% live speaker meter, got "${epMeterL && epMeterL.style.width}"`);
+const routingAdvice = window.document.getElementById("routingAdviceBanner");
+assert(routingAdvice && !routingAdvice.classList.contains("hidden"), "Expected #routingAdviceBanner visible when HFP active");
+assert(routingAdvice.textContent.includes("Switch to Stereo"), "Expected Switch to Stereo button in HFP banner");
+assert(window.document.getElementById("endpointsContainer").textContent.includes("BT Memory Restored"), "Expected BT Memory Restored badge");
+
 assert.equal(errors.length, 0, `Errors detected during UI smoke test:\n${errors.join("\n")}`);
 
 activeTimers.forEach(id => window.clearInterval(id));

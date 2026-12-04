@@ -119,6 +119,8 @@ struct OutputEndpointDiagnostics {
   uint64_t dropped_frames = 0;
   uint64_t recovery_events = 0;
   double resampling_ratio = 1.0;
+  float peak_left = 0.0f;
+  float peak_right = 0.0f;
   LatencyBreakdown latency;
   SpeakerDspConfig dsp;
   std::string bt_profile_label;
@@ -329,6 +331,8 @@ class AudioEngine {
     std::string last_error;
     bool primed = false;
     bool format_configured = false;
+    std::atomic<float> peak_l_atomic{0.0f};
+    std::atomic<float> peak_r_atomic{0.0f};
     std::vector<float> render_scratch;  // preallocated; zero heap alloc during pull!
   };
 

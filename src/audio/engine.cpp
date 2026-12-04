@@ -1643,6 +1643,8 @@ bool AudioEngine::pull_endpoint_audio(const std::string& id,
 
   std::lock_guard<std::mutex> sl(slot->mu);
   if (paused_atomic_.load() || !slot->primed || !slot->cfg.is_connected) {
+    slot->peak_l_atomic.store(0.0f);
+    slot->peak_r_atomic.store(0.0f);
     std::memset(out_raw, 0, frames * out_fmt.block_align());
     if (out_is_silent) *out_is_silent = true;
     return true;
@@ -1665,12 +1667,21 @@ bool AudioEngine::pull_endpoint_audio(const std::string& id,
   bool ok = slot->resampler.render(tmp_stereo, use_frames, ratio, slot->cfg.dsp);
 
   bool silent = slot->cfg.dsp.muted || paused_atomic_.load();
+  float peak_l = 0.0f;
+  float peak_r = 0.0f;
   if (!silent) {
-    silent = true;
-    for (size_t i = 0; i < use_frames * 2; ++i) {
-      if (std::abs(tmp_stereo[i]) > 1e-7f) { silent = false; break; }
+    for (size_t i = 0; i < use_frames; ++i) {
+      float al = std::abs(tmp_stereo[i * 2]);
+      float ar = std::abs(tmp_stereo[i * 2 + 1]);
+      if (al > peak_l) peak_l = al;
+      if (ar > peak_r) peak_r = ar;
     }
+    silent = (peak_l <= 1e-7f && peak_r <= 1e-7f);
   }
+  const float prev_l = slot->peak_l_atomic.load();
+  const float prev_r = slot->peak_r_atomic.load();
+  slot->peak_l_atomic.store(std::min(1.0f, std::max(peak_l, prev_l * 0.65f)));
+  slot->peak_r_atomic.store(std::min(1.0f, std::max(peak_r, prev_r * 0.65f)));
   if (out_is_silent) *out_is_silent = silent;
 
   convert_from_stereo_float(tmp_stereo, use_frames, out_fmt, out_raw);
@@ -1779,6 +1790,8 @@ EngineDiagnostics AudioEngine::get_diagnostics() const {
     ed.dropped_frames = s->dropped_frames;
     ed.recovery_events = s->recovery_events;
     ed.resampling_ratio = s->resampler.smoothed_ratio();
+    ed.peak_left = s->peak_l_atomic.load();
+    ed.peak_right = s->peak_r_atomic.load();
     ed.latency.clock_drift_ppm = s->clock.drift_ppm();
     ed.latency.endpoint_latency_ms = s->endpoint_latency_ms;
     ed.latency.hardware_latency_ms = (s->format.sample_rate > 0 && s->state == EndpointState::Active)

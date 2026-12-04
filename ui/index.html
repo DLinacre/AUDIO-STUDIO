@@ -89,7 +89,7 @@
 
         <div class="sidebar-footer">
           <canvas id="sidebarSpectrumCanvas" width="180" height="48" aria-label="Live audio spectrum"></canvas>
-          <div class="sidebar-ver mono" id="sidebarVersionTag">v1.1.1-dev</div>
+          <div class="sidebar-ver mono" id="sidebarVersionTag">v1.2.0-dev</div>
         </div>
       </aside>
 
@@ -276,10 +276,16 @@
                 <button class="btn btn-sm active-mode" id="modeLoopbackBtn" type="button">Windows Audio Mirror</button>
                 <button class="btn btn-sm btn-ghost" id="modeTransportBtn" type="button">Studio Player</button>
               </div>
-              <label class="switch-row">
-                <input type="checkbox" class="switch" id="followDefaultChk" checked />
-                <span>Follow Windows Default Output automatically</span>
-              </label>
+              <div class="btn-row">
+                <label class="switch-row">
+                  <input type="checkbox" class="switch" id="followDefaultChk" checked />
+                  <span>Follow Windows Default Output</span>
+                </label>
+                <label class="switch-row" title="Prefer Bluetooth Stereo (A2DP) and guard against low-bandwidth 16 kHz Hands-Free (HFP) profiles">
+                  <input type="checkbox" class="switch" id="hfpAutoGuardChk" checked />
+                  <span>HFP Auto-Guard</span>
+                </label>
+              </div>
             </div>
 
             <div id="discoveredBtBanner" class="bt-discovery-strip">
@@ -580,7 +586,7 @@
             <div class="card" id="updatesCard">
               <div class="card-head">
                 <h2>Updates</h2>
-                <span class="badge mono" id="updateVersionBadge">v1.1.1-dev</span>
+                <span class="badge mono" id="updateVersionBadge">v1.2.0-dev</span>
               </div>
               <p class="hint" id="updateStatusMsg">Ready to check GitHub Releases for SHA-256 verified updates.</p>
               <div class="update-meta mono" id="updateMetaLine">Channel: development &bull; Latest: -- &bull; SHA-256: --</div>

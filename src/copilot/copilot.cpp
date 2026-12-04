@@ -373,7 +373,14 @@ CopilotResponse analyze_deterministic(const std::string& question,
     if (!handsfree_notes.empty()) {
       found_issue = true;
       ans << "Heads-up: \"" << handsfree_notes.front()
-          << "\" is using the low-quality Hands-Free headset profile. Turn it off and enable the \"Stereo\" / \"Headphones\" entry instead if available.\n";
+          << "\" is using the low-quality Hands-Free headset profile (16 kHz mono). Click \"Switch to Stereo (Disable Hands-Free)\" below to switch to its stereo A2DP output.\n";
+      resp.suggested_actions.push_back({
+          "fix_hfp_guard",
+          "Switch to Stereo (Disable Hands-Free)",
+          "Disables low-bandwidth Hands-Free (HFP) speakers and enables their matching Bluetooth Stereo (A2DP) output.",
+          "",
+          false
+      });
     }
     if (!offline_notes.empty()) {
       found_issue = true;
@@ -643,6 +650,77 @@ bool apply_safe_repair_action(const SuggestedRepairAction& action,
       engine.record_endpoint_recovery(ep.id);
     }
     result_message = "Marked all active endpoints for clean clock recalibration and recovery.";
+    return true;
+  }
+  if (action.id == "fix_hfp_guard") {
+    auto eps = engine.get_endpoint_configs();
+    int disabled_hfp = 0;
+    int enabled_stereo = 0;
+    std::vector<std::string> hfp_containers;
+    std::vector<std::string> hfp_names;
+
+    for (auto& ep : eps) {
+      if (ep.is_hands_free && ep.enabled) {
+        ep.enabled = false;
+        ++disabled_hfp;
+        if (!ep.container_id.empty()) hfp_containers.push_back(ep.container_id);
+        hfp_names.push_back(studio::library::make_bt_memory_key("", "", ep.name));
+        engine.upsert_endpoint_config(ep);
+      }
+    }
+    for (auto& ep : eps) {
+      if (ep.is_hands_free || !ep.is_connected || ep.enabled) continue;
+      bool same_dev = false;
+      if (!ep.container_id.empty()) {
+        for (const auto& cid : hfp_containers) {
+          if (cid == ep.container_id) { same_dev = true; break; }
+        }
+      }
+      if (!same_dev) {
+        std::string k = studio::library::make_bt_memory_key("", "", ep.name);
+        for (const auto& hn : hfp_names) {
+          if (!k.empty() && k == hn) { same_dev = true; break; }
+        }
+      }
+      if (same_dev) {
+        ep.enabled = true;
+        ++enabled_stereo;
+        engine.upsert_endpoint_config(ep);
+      }
+    }
+    auto s = library.get_settings();
+    for (const auto& ep : eps) {
+      bool found = false;
+      for (auto& sep : s.endpoints) {
+        if (sep.id == ep.id) {
+          sep.enabled = ep.enabled;
+          found = true;
+          break;
+        }
+      }
+      if (!found && ep.enabled) {
+        studio::library::EndpointSavedConfig sep;
+        sep.id = ep.id; sep.name = ep.name; sep.enabled = ep.enabled;
+        sep.is_bluetooth = ep.is_bluetooth;
+        sep.bluetooth_latency_ms = ep.bluetooth_latency_ms;
+        sep.user_offset_ms = ep.user_offset_ms;
+        sep.volume = ep.dsp.volume; sep.muted = ep.dsp.muted;
+        sep.bypass = ep.dsp.bypass; sep.soft_limiter = ep.dsp.soft_limiter;
+        sep.clarity_preset = static_cast<int>(ep.dsp.clarity);
+        sep.channel_mode = static_cast<int>(ep.dsp.channel_mode);
+        s.endpoints.push_back(std::move(sep));
+      }
+    }
+    library.update_settings(s);
+    if (disabled_hfp == 0) {
+      result_message = "No active Hands-Free (HFP) speakers needed switching.";
+    } else if (enabled_stereo > 0) {
+      result_message = "Disabled " + std::to_string(disabled_hfp) +
+                       " Hands-Free output(s) and switched to Bluetooth Stereo (A2DP).";
+    } else {
+      result_message = "Disabled " + std::to_string(disabled_hfp) +
+                       " low-bandwidth Hands-Free (HFP) output(s).";
+    }
     return true;
   }
 

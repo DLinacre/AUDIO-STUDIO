@@ -59,11 +59,20 @@ struct SpeakerScene {
   std::vector<EndpointSavedConfig> endpoints;
 };
 
+struct BluetoothLatencyProfile {
+  std::string key;       // cid:{GUID}, aep:{id}, or name:{normalized}
+  std::string name;
+  double bluetooth_latency_ms = 0.0;
+  double user_offset_ms = 0.0;
+  int64_t updated_at_ms = 0;
+};
+
 struct StudioSettings {
   int version = 1;
   bool start_with_windows = false;
   bool close_to_tray = true;
   bool follow_windows_default = true;
+  bool hfp_auto_guard = true;
   std::string primary_device_id;
   bool global_bypass_dsp = true;
   int clarity_preset = 0;  // 0=Off by default!
@@ -105,7 +114,27 @@ struct StudioSettings {
 
   std::vector<EndpointSavedConfig> endpoints;
   std::vector<SpeakerScene> scenes;
+  std::vector<BluetoothLatencyProfile> bt_latency_profiles;
 };
+
+std::string make_bt_memory_key(const std::string& container_id,
+                               const std::string& aep_id,
+                               const std::string& name);
+
+void remember_bt_latency(StudioSettings& settings,
+                         const std::string& container_id,
+                         const std::string& aep_id,
+                         const std::string& name,
+                         double bluetooth_latency_ms,
+                         double user_offset_ms);
+
+bool restore_bt_latency(const StudioSettings& settings,
+                        const std::string& container_id,
+                        const std::string& aep_id,
+                        const std::string& name,
+                        double& bluetooth_latency_ms,
+                        double& user_offset_ms,
+                        std::string& bt_latency_source);
 
 // Validates that `id` is strictly [a-zA-Z0-9_-]{1,64} (blocks path traversal).
 bool is_safe_id(const std::string& id);
