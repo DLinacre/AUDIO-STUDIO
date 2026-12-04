@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$ReleaseBase = "https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.2.0-dev"
+$ReleaseBase = "https://github.com/DLinacre/AUDIO-STUDIO/releases/download/v1.2.1-dev"
 $SetupName = "LIN4CRE-AudioStudio-Setup.exe"
 $SumsName = "SHA256SUMS.txt"
 
@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 $SetupPath = Join-Path $WorkDir $SetupName
 $SumsPath = Join-Path $WorkDir $SumsName
 
-Write-Host "Downloading $SetupName (v1.2.0-dev)..." -ForegroundColor Cyan
+Write-Host "Downloading $SetupName (v1.2.1-dev)..." -ForegroundColor Cyan
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Invoke-WebRequest -Uri "$ReleaseBase/$SetupName" -OutFile $SetupPath -UseBasicParsing
 Invoke-WebRequest -Uri "$ReleaseBase/$SumsName" -OutFile $SumsPath -UseBasicParsing

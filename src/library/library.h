@@ -36,6 +36,16 @@ struct TrackEntry {
   int play_count = 0;
 };
 
+struct FolderImportResult {
+  std::string folder_path;
+  int scanned_files = 0;
+  int imported_count = 0;
+  int skipped_existing = 0;
+  int failed_count = 0;
+  std::vector<TrackEntry> imported_tracks;
+  std::vector<std::string> errors;
+};
+
 struct EndpointSavedConfig {
   std::string id;
   std::string name;
@@ -168,12 +178,17 @@ class MusicLibrary {
   bool upsert_track(const TrackEntry& track);
   bool delete_track(const std::string& id, bool delete_local_files = false);
 
-  // Local audio file import (validates file existence & decodability)
+  // Local audio file & folder import (validates file existence & decodability)
   bool import_local_audio(const std::string& file_path,
                           const std::string& title,
                           const std::string& artist,
                           TrackEntry& out_track,
                           std::string* err_out = nullptr);
+
+  bool import_local_folder(const std::string& folder_path,
+                           bool recursive,
+                           FolderImportResult& out_result,
+                           std::string* err_out = nullptr);
 
   // Custom lyrics & per-track offsets
   bool save_track_lyrics(const std::string& id,

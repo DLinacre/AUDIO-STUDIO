@@ -12,9 +12,27 @@
 #include <cmath>
 #include <cstring>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace studio::audio {
 
 namespace {
+
+#ifdef _WIN32
+std::wstring utf8_to_wide_ae(const std::string& s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  if (n <= 0) return {};
+  std::wstring out(static_cast<size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &out[0], n);
+  return out;
+}
+#endif
 
 constexpr double kPi = 3.14159265358979323846;
 
@@ -152,53 +170,98 @@ bool decode_audio_file(const std::string& path,
   unsigned int sr = 0;
   std::vector<float> raw_stereo;
 
-  if (ends_with_ci(path, ".wav")) {
+  auto decode_wav = [&](const std::string& p) -> bool {
+#ifdef _WIN32
+    std::wstring wp = utf8_to_wide_ae(p);
     drwav_uint64 total_frames = 0;
-    float* pcm = drwav_open_file_and_read_pcm_frames_f32(path.c_str(), &channels, &sr, &total_frames, nullptr);
-    if (!pcm) {
-      if (err_out) *err_out = "Failed to decode WAV file: " + path;
-      return false;
-    }
+    float* pcm = wp.empty() ? nullptr
+                            : drwav_open_file_and_read_pcm_frames_f32_w(wp.c_str(), &channels, &sr, &total_frames, nullptr);
+#else
+    drwav_uint64 total_frames = 0;
+    float* pcm = drwav_open_file_and_read_pcm_frames_f32(p.c_str(), &channels, &sr, &total_frames, nullptr);
+#endif
+    if (!pcm) return false;
     to_stereo_interleaved(pcm, static_cast<size_t>(total_frames), channels, raw_stereo);
     drwav_free(pcm, nullptr);
-  } else if (ends_with_ci(path, ".mp3")) {
+    return true;
+  };
+
+  auto decode_mp3 = [&](const std::string& p) -> bool {
+#ifdef _WIN32
+    std::wstring wp = utf8_to_wide_ae(p);
+    drmp3 mp3{};
+    if (wp.empty() || !drmp3_init_file_w(&mp3, wp.c_str(), nullptr)) return false;
+    channels = mp3.channels;
+    sr = mp3.sampleRate;
+    std::vector<float> all;
+    std::vector<float> chunk(4096 * std::max(1u, channels));
+    drmp3_uint64 nread = 0;
+    while ((nread = drmp3_read_pcm_frames_f32(&mp3, 4096, chunk.data())) > 0) {
+      all.insert(all.end(), chunk.begin(), chunk.begin() + static_cast<size_t>(nread * channels));
+    }
+    drmp3_uninit(&mp3);
+    if (all.empty()) return false;
+    to_stereo_interleaved(all.data(), all.size() / std::max(1u, channels), channels, raw_stereo);
+    return true;
+#else
     drmp3_config cfg{};
     drmp3_uint64 total_frames = 0;
-    float* pcm = drmp3_open_file_and_read_pcm_frames_f32(path.c_str(), &cfg, &total_frames, nullptr);
-    if (!pcm) {
-      if (err_out) *err_out = "Failed to decode MP3 file: " + path;
-      return false;
-    }
+    float* pcm = drmp3_open_file_and_read_pcm_frames_f32(p.c_str(), &cfg, &total_frames, nullptr);
+    if (!pcm) return false;
     channels = cfg.channels;
     sr = cfg.sampleRate;
     to_stereo_interleaved(pcm, static_cast<size_t>(total_frames), channels, raw_stereo);
     drmp3_free(pcm, nullptr);
-  } else if (ends_with_ci(path, ".flac")) {
+    return true;
+#endif
+  };
+
+  auto decode_flac = [&](const std::string& p) -> bool {
+#ifdef _WIN32
+    std::wstring wp = utf8_to_wide_ae(p);
+    drflac* fl = wp.empty() ? nullptr : drflac_open_file_w(wp.c_str(), nullptr);
+    if (!fl) return false;
+    channels = fl->channels;
+    sr = fl->sampleRate;
+    std::vector<float> all;
+    std::vector<float> chunk(4096 * std::max(1u, channels));
+    drflac_uint64 nread = 0;
+    while ((nread = drflac_read_pcm_frames_f32(fl, 4096, chunk.data())) > 0) {
+      all.insert(all.end(), chunk.begin(), chunk.begin() + static_cast<size_t>(nread * channels));
+    }
+    drflac_close(fl);
+    if (all.empty()) return false;
+    to_stereo_interleaved(all.data(), all.size() / std::max(1u, channels), channels, raw_stereo);
+    return true;
+#else
     drflac_uint64 total_frames = 0;
-    float* pcm = drflac_open_file_and_read_pcm_frames_f32(path.c_str(), &channels, &sr, &total_frames, nullptr);
-    if (!pcm) {
+    float* pcm = drflac_open_file_and_read_pcm_frames_f32(p.c_str(), &channels, &sr, &total_frames, nullptr);
+    if (!pcm) return false;
+    to_stereo_interleaved(pcm, static_cast<size_t>(total_frames), channels, raw_stereo);
+    drflac_free(pcm, nullptr);
+    return true;
+#endif
+  };
+
+  if (ends_with_ci(path, ".wav")) {
+    if (!decode_wav(path)) {
+      if (err_out) *err_out = "Failed to decode WAV file: " + path;
+      return false;
+    }
+  } else if (ends_with_ci(path, ".mp3")) {
+    if (!decode_mp3(path)) {
+      if (err_out) *err_out = "Failed to decode MP3 file: " + path;
+      return false;
+    }
+  } else if (ends_with_ci(path, ".flac")) {
+    if (!decode_flac(path)) {
       if (err_out) *err_out = "Failed to decode FLAC file: " + path;
       return false;
     }
-    to_stereo_interleaved(pcm, static_cast<size_t>(total_frames), channels, raw_stereo);
-    drflac_free(pcm, nullptr);
   } else {
-    drwav_uint64 wf = 0;
-    if (float* pcm = drwav_open_file_and_read_pcm_frames_f32(path.c_str(), &channels, &sr, &wf, nullptr)) {
-      to_stereo_interleaved(pcm, static_cast<size_t>(wf), channels, raw_stereo);
-      drwav_free(pcm, nullptr);
-    } else {
-      drmp3_config cfg{};
-      drmp3_uint64 mf = 0;
-      if (float* mpcm = drmp3_open_file_and_read_pcm_frames_f32(path.c_str(), &cfg, &mf, nullptr)) {
-        channels = cfg.channels;
-        sr = cfg.sampleRate;
-        to_stereo_interleaved(mpcm, static_cast<size_t>(mf), channels, raw_stereo);
-        drmp3_free(mpcm, nullptr);
-      } else {
-        if (err_out) *err_out = "Unsupported or unreadable audio format (supported: WAV, MP3, FLAC): " + path;
-        return false;
-      }
+    if (!decode_wav(path) && !decode_mp3(path) && !decode_flac(path)) {
+      if (err_out) *err_out = "Unsupported or unreadable audio format (supported: WAV, MP3, FLAC): " + path;
+      return false;
     }
   }
 

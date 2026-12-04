@@ -637,40 +637,65 @@ bool MusicLibrary::delete_track(const std::string& id, bool delete_local_files) 
   return save_library_locked();
 }
 
+namespace {
+fs::path path_from_utf8(const std::string& utf8) {
+#ifdef _WIN32
+  return fs::path(ytl::utf8_to_wide(utf8));
+#else
+  return fs::path(utf8);
+#endif
+}
+
+std::string path_to_utf8(const fs::path& p) {
+#ifdef _WIN32
+  return ytl::wide_to_utf8(p.wstring());
+#else
+  return p.string();
+#endif
+}
+
+bool is_supported_audio_ext(const std::string& ext_lower) {
+  return ext_lower == ".wav" || ext_lower == ".mp3" || ext_lower == ".flac";
+}
+}  // namespace
+
 bool MusicLibrary::import_local_audio(const std::string& file_path,
                                       const std::string& title,
                                       const std::string& artist,
                                       TrackEntry& out_track,
                                       std::string* err_out) {
   std::error_code ec;
-  if (file_path.empty() || !fs::exists(file_path, ec) || !fs::is_regular_file(file_path, ec)) {
+  fs::path p = path_from_utf8(file_path);
+  if (file_path.empty() || !fs::exists(p, ec) || !fs::is_regular_file(p, ec)) {
     if (err_out) *err_out = "Local audio file does not exist: " + file_path;
     return false;
   }
 
+  std::string canon_path = path_to_utf8(fs::weakly_canonical(p, ec));
+  if (canon_path.empty()) canon_path = file_path;
+
   std::vector<float> pcm;
   std::string dec_err;
   constexpr uint32_t kProbeSr = 48000;
-  if (!studio::audio::decode_audio_file(file_path, kProbeSr, pcm, &dec_err) || pcm.empty()) {
+  if (!studio::audio::decode_audio_file(canon_path, kProbeSr, pcm, &dec_err) || pcm.empty()) {
     if (err_out) *err_out = dec_err.empty() ? "Could not decode local audio file." : dec_err;
     return false;
   }
 
   double dur_s = static_cast<double>(pcm.size() / 2) / static_cast<double>(kProbeSr);
-  fs::path p(file_path);
-  std::string fallback_title = p.stem().string();
+  std::string fallback_title = path_to_utf8(p.stem());
   ytl::TrackInfo cleaned = ytl::clean_track(
       ytl::TrackInfo{title.empty() ? fallback_title : title, artist, "", dur_s, ""},
       artist.empty());
 
   TrackEntry entry;
-  entry.id = make_local_id(fs::weakly_canonical(p, ec).string());
+  entry.id = make_local_id(canon_path);
   entry.title = cleaned.title.empty() ? fallback_title : cleaned.title;
   entry.artist = cleaned.artist;
   entry.duration_s = dur_s;
   entry.duration_str = ytl::format_time(static_cast<int64_t>(dur_s * 1000.0));
   entry.source_type = "local_file";
-  entry.original_path = fs::weakly_canonical(p, ec).string();
+  entry.original_path = canon_path;
   entry.media_available = true;
   entry.karaoke_status = "none";
   entry.lyrics_status = "none";
@@ -680,7 +705,7 @@ bool MusicLibrary::import_local_audio(const std::string& file_path,
   fs::path sibling_lrc = p;
   sibling_lrc.replace_extension(".lrc");
   if (fs::exists(sibling_lrc, ec)) {
-    std::string raw_lrc = read_text_file(sibling_lrc.string());
+    std::string raw_lrc = read_text_file(path_to_utf8(sibling_lrc));
     ytl::Lyrics parsed;
     if (!raw_lrc.empty() && ytl::parse_local_lyrics(raw_lrc, parsed)) {
       entry.lrc_text = raw_lrc;
@@ -694,6 +719,110 @@ bool MusicLibrary::import_local_audio(const std::string& file_path,
     return false;
   }
   out_track = entry;
+  return true;
+}
+
+bool MusicLibrary::import_local_folder(const std::string& folder_path,
+                                       bool recursive,
+                                       FolderImportResult& out_result,
+                                       std::string* err_out) {
+  out_result = FolderImportResult{};
+  out_result.folder_path = folder_path;
+  std::error_code ec;
+  fs::path dir = path_from_utf8(folder_path);
+  if (folder_path.empty() || !fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
+    if (err_out) *err_out = "Folder does not exist: " + folder_path;
+    return false;
+  }
+  fs::path canon_dir = fs::weakly_canonical(dir, ec);
+  if (!ec && !canon_dir.empty()) {
+    dir = canon_dir;
+    out_result.folder_path = path_to_utf8(dir);
+  }
+
+  // Snapshot existing canonical paths so re-scanning a folder is instant and idempotent
+  std::vector<std::string> existing_paths;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    existing_paths.reserve(tracks_.size());
+    for (const auto& t : tracks_) {
+      if (!t.original_path.empty()) {
+        existing_paths.push_back(ytl::to_lower_ascii(t.original_path));
+      }
+    }
+  }
+  auto already_in_library = [&existing_paths](const std::string& p_utf8) {
+    std::string lp = ytl::to_lower_ascii(p_utf8);
+    for (const auto& e : existing_paths) {
+      if (e == lp) return true;
+    }
+    return false;
+  };
+
+  constexpr size_t kMaxFolderFiles = 2000;
+  std::vector<fs::path> candidates;
+  auto collect_entry = [&](const fs::directory_entry& de) {
+    std::error_code fec;
+    if (!de.is_regular_file(fec)) return;
+    std::string ext = ytl::to_lower_ascii(path_to_utf8(de.path().extension()));
+    if (is_supported_audio_ext(ext)) {
+      candidates.push_back(de.path());
+    }
+  };
+
+  if (recursive) {
+    fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+    fs::recursive_directory_iterator end;
+    for (; !ec && it != end && candidates.size() < kMaxFolderFiles; it.increment(ec)) {
+      collect_entry(*it);
+    }
+  } else {
+    fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+    fs::directory_iterator end;
+    for (; !ec && it != end && candidates.size() < kMaxFolderFiles; it.increment(ec)) {
+      collect_entry(*it);
+    }
+  }
+
+  std::sort(candidates.begin(), candidates.end(), [](const fs::path& a, const fs::path& b) {
+    return ytl::to_lower_ascii(path_to_utf8(a)) < ytl::to_lower_ascii(path_to_utf8(b));
+  });
+
+  out_result.scanned_files = static_cast<int>(candidates.size());
+  if (candidates.empty()) {
+    if (err_out) *err_out = "No .wav, .mp3, or .flac files found in that folder.";
+    return false;
+  }
+
+  // Import in reverse sorted order so alphabetical #1 sits at the top of the library list
+  for (auto rit = candidates.rbegin(); rit != candidates.rend(); ++rit) {
+    std::error_code cec;
+    fs::path cp = fs::weakly_canonical(*rit, cec);
+    std::string f_utf8 = path_to_utf8((!cec && !cp.empty()) ? cp : *rit);
+    if (already_in_library(f_utf8)) {
+      ++out_result.skipped_existing;
+      continue;
+    }
+    TrackEntry entry;
+    std::string per_err;
+    if (import_local_audio(f_utf8, "", "", entry, &per_err)) {
+      ++out_result.imported_count;
+      existing_paths.push_back(ytl::to_lower_ascii(entry.original_path));
+      out_result.imported_tracks.push_back(std::move(entry));
+    } else {
+      ++out_result.failed_count;
+      if (out_result.errors.size() < 5) {
+        out_result.errors.push_back(path_to_utf8(rit->filename()) + ": " +
+                                    (per_err.empty() ? "decode failed" : per_err));
+      }
+    }
+  }
+
+  if (out_result.imported_count == 0 && out_result.skipped_existing == 0 && err_out) {
+    *err_out = out_result.errors.empty() ? "Failed to import any audio files from folder."
+                                         : out_result.errors.front();
+    return false;
+  }
   return true;
 }
 
